@@ -4,12 +4,11 @@
 
 // Twilight Princess / Dusklight Decomp Headers
 #include "d/d_com_inf_game.h"
-#include "d/d_procname.h"
+#include "d_procname.h"
 #include "d/cc/d_cc_d.h"
 #include "d/cc/d_cc_s.h"
 #include "d/d_debug_viewer.h"
 #include "f_op/f_op_actor_mng.h"
-#include "f_op/f_op_actor_iter.h"
 #include "m_Do/m_Do_controller_pad.h"
 #include "SSystem/SComponent/c_xyz.h"
 
