@@ -48,6 +48,8 @@ static const SpawnPreset kSpawnPresets[] = {
     { "Lizalfos",         "E_DN",   0xFF000000 },
     { "Keese",            "E_BA",   0xFF000000 },
     { "Stalfos",          "E_SF",   0xFF000000 },
+    { "Cucco (Chicken)",  "Ni",     0x00000000 },
+    { "Bomb",             "Bomb",   0x00000000 },
 };
 
 static constexpr int kPresetCount = static_cast<int>(sizeof(kSpawnPresets) / sizeof(kSpawnPresets[0]));
@@ -86,11 +88,12 @@ namespace DebugState {
     bool bGodMode           = false;
     bool bInfiniteAmmo      = false;
     bool bMoonJump          = true;
+    bool bTargetSpamChaos   = true; // Hold Target (L) + A = 10 Bombs, + B = 15 Cuccos
     bool bSuperSpeed        = false;
     bool bHeartToRupee      = false;
 
     // Status Toast
-    char lastActionMsg[96]  = "Ready - Press L+START to toggle UI";
+    char lastActionMsg[96]  = "Ready - Target+A: 10 Bombs | Target+B: 15 Cuccos";
     int  toastTimer         = 240;
 }
 
@@ -103,13 +106,12 @@ static void set_status(const char* fmt, ...) {
 }
 
 // ============================================================================
-// 3. SAFE ENTITY SPAWNER
+// 3. SAFE ENTITY SPAWNER (Menu & Target-Chaos Clusters)
 // ============================================================================
 
-static void spawn_preset(int presetIdx, int count) {
-    if (presetIdx < 0 || presetIdx >= kPresetCount) presetIdx = 0;
+static void spawn_actor_cluster(const char* stageObjName, const char* displayLabel, u32 params, int count, bool atLockedTarget) {
     if (count < 1) count = 1;
-    if (count > 8) count = 8;
+    if (count > 25) count = 25;
 
     fopAc_ac_c* player = dComIfGp_getPlayer(0);
     if (!player) {
@@ -117,10 +119,9 @@ static void spawn_preset(int presetIdx, int count) {
         return;
     }
 
-    const SpawnPreset& preset = kSpawnPresets[presetIdx];
-    dStage_objectNameInf* objInfo = dStage_searchName(preset.stageObjName);
+    dStage_objectNameInf* objInfo = dStage_searchName(stageObjName);
     if (!objInfo) {
-        set_status("Actor not in stage table: %s", preset.stageObjName);
+        set_status("Actor not in stage table: %s", stageObjName);
         return;
     }
 
@@ -129,18 +130,33 @@ static void spawn_preset(int presetIdx, int count) {
         roomNo = fopAcM_GetRoomNo(player);
     }
 
+    // Center cluster on locked-on Z-Target actor if available, otherwise in front of Link
+    fopAc_ac_c* targetActor = atLockedTarget ? dComIfGp_getAttention().LockonTarget(0) : nullptr;
+    cXyz basePos = player->current.pos;
+    s16 baseAngle = player->shape_angle.y;
+
+    if (targetActor) {
+        basePos = targetActor->current.pos;
+    } else {
+        basePos.x += static_cast<f32>(DebugState::spawnDistance) * cM_ssin(baseAngle);
+        basePos.z += static_cast<f32>(DebugState::spawnDistance) * cM_scos(baseAngle);
+    }
+
     int spawned = 0;
     for (int i = 0; i < count; ++i) {
-        cXyz spawnPos = player->current.pos;
-        s16 angleY = static_cast<s16>(player->shape_angle.y + (i - count / 2) * 0x1200);
-        spawnPos.x += static_cast<f32>(DebugState::spawnDistance) * cM_ssin(angleY);
-        spawnPos.z += static_cast<f32>(DebugState::spawnDistance) * cM_scos(angleY);
-        spawnPos.y += 10.0f; // Slight elevation prevents floor clipping on spawn
+        cXyz spawnPos = basePos;
+        if (count > 1) {
+            s16 ringAngle = static_cast<s16>((i * 0x10000) / count);
+            f32 spread = (count >= 10) ? 75.0f : 55.0f;
+            spawnPos.x += spread * cM_ssin(ringAngle);
+            spawnPos.z += spread * cM_scos(ringAngle);
+        }
+        spawnPos.y += 25.0f; // Drop slightly above ground so bombs & cuccos land cleanly
 
-        csXyz spawnAngle(0, static_cast<s16>(angleY + 0x8000), 0);
+        csXyz spawnAngle(0, static_cast<s16>(baseAngle + 0x8000), 0);
         fpc_ProcID procId = fopAcM_create(
             objInfo->procname,
-            preset.params,
+            params,
             &spawnPos,
             roomNo,
             &spawnAngle,
@@ -154,11 +170,17 @@ static void spawn_preset(int presetIdx, int count) {
     }
 
     if (spawned > 0) {
-        set_status("Spawned %dx %s (Room %d)", spawned, preset.label, static_cast<int>(roomNo));
-        mods::log::info("[Dusklight Debugger] Spawned %dx %s", spawned, preset.label);
+        set_status("Spawned %dx %s!", spawned, displayLabel);
+        mods::log::info("[Dusklight Debugger] Spawned %dx %s", spawned, displayLabel);
     } else {
-        set_status("Spawn failed for %s", preset.label);
+        set_status("Spawn failed for %s", displayLabel);
     }
+}
+
+static void spawn_preset(int presetIdx, int count) {
+    if (presetIdx < 0 || presetIdx >= kPresetCount) presetIdx = 0;
+    const SpawnPreset& preset = kSpawnPresets[presetIdx];
+    spawn_actor_cluster(preset.stageObjName, preset.label, preset.params, count, false);
 }
 
 // ============================================================================
@@ -237,7 +259,6 @@ static bool world_to_screen(const view_class* view, const cXyz& worldPos, f32& o
     Vec camSpace;
     MTXMultVec(const_cast<MtxP>(view->viewMtx), reinterpret_cast<const Vec*>(&worldPos), &camSpace);
 
-    // Camera looks down -Z in GX
     if (camSpace.z >= -12.0f || !std::isfinite(camSpace.z)) return false;
 
     f32 fovyRad = (view->fovy * 3.14159265f) / 180.0f;
@@ -406,7 +427,7 @@ static void render_imgui_overlay() {
     // 2. Floating ImGui-Style Window
     const f32 winX = 16.0f;
     const f32 winY = 16.0f;
-    const f32 winW = 285.0f;
+    const f32 winW = 290.0f;
     const f32 titleH = 22.0f;
 
     draw_filled_rect(winX, winY, winW, titleH, GXColor{ 26, 56, 96, 245 });
@@ -451,197 +472,3 @@ static void render_imgui_overlay() {
 
         // Tab Contents
         f32 itemX = winX + 12.0f;
-        f32 itemW = winW - 24.0f;
-        f32 rowY  = tabY + 27.0f;
-        f32 stepY = 23.0f;
-
-        if (DebugState::activeTab == TAB_SPAWNER) {
-            if (DebugState::cursorIndex == 0) {
-                draw_filled_rect(itemX - 4.0f, rowY - 2.0f, itemW + 8.0f, 19.0f, GXColor{ 41, 74, 122, 180 });
-            }
-            draw_filled_rect(itemX, rowY, 155.0f, 15.0f, GXColor{ 28, 42, 62, 240 });
-            draw_outline_rect(itemX, rowY, 155.0f, 15.0f, 1.0f, GXColor{ 75, 130, 195, 220 });
-            if (font) {
-                J2DPrint p = make_printer(font);
-                p.initiate();
-                p.setFontSize(12.5f, 12.5f);
-                p.setCharColor(JUtility::TColor(240, 245, 255, 255));
-                p.print(itemX + 6.0f, rowY + 12.0f, 255, "< %s >", kSpawnPresets[DebugState::selectedPreset].label);
-                p.print(itemX + 163.0f, rowY + 12.0f, 255, "Entity");
-            }
-
-            draw_imgui_slider(font, itemX, rowY + stepY * 1, itemW, "Distance", DebugState::spawnDistance, 100, 800, DebugState::cursorIndex == 1);
-            draw_imgui_slider(font, itemX, rowY + stepY * 2, itemW, "Count", DebugState::spawnCount, 1, 8, DebugState::cursorIndex == 2);
-            draw_imgui_button(font, itemX, rowY + stepY * 3, itemW, "Spawn Selected Entity (L+A)", DebugState::cursorIndex == 3);
-        }
-        else if (DebugState::activeTab == TAB_HITBOXES) {
-            draw_imgui_checkbox(font, itemX, rowY + stepY * 0, itemW, "Enable Hitbox Overlay", DebugState::bShowHitboxes, DebugState::cursorIndex == 0);
-            draw_imgui_checkbox(font, itemX, rowY + stepY * 1, itemW, "Enemy Hurt/Hitboxes (Red)", DebugState::bShowEnemyBoxes, DebugState::cursorIndex == 1);
-            draw_imgui_checkbox(font, itemX, rowY + stepY * 2, itemW, "Friendly / Midna (Green)", DebugState::bShowFriendlyBoxes, DebugState::cursorIndex == 2);
-            draw_imgui_checkbox(font, itemX, rowY + stepY * 3, itemW, "Show Actor ID & HP Tags", DebugState::bShowLabelsAndHP, DebugState::cursorIndex == 3);
-        }
-        else if (DebugState::activeTab == TAB_PLAYER) {
-            draw_imgui_checkbox(font, itemX, rowY + stepY * 0, itemW, "God Mode (Full HP/Magic)", DebugState::bGodMode, DebugState::cursorIndex == 0);
-            draw_imgui_checkbox(font, itemX, rowY + stepY * 1, itemW, "Infinite Arrows", DebugState::bInfiniteAmmo, DebugState::cursorIndex == 1);
-            draw_imgui_checkbox(font, itemX, rowY + stepY * 2, itemW, "Moon Jump (Hold L+Z)", DebugState::bMoonJump, DebugState::cursorIndex == 2);
-            draw_imgui_checkbox(font, itemX, rowY + stepY * 3, itemW, "Super Movement Speed", DebugState::bSuperSpeed, DebugState::cursorIndex == 3);
-        }
-
-        // Status Footer Bar
-        f32 footY = bodyY + bodyH - 22.0f;
-        draw_filled_rect(winX + 4.0f, footY, winW - 8.0f, 18.0f, GXColor{ 22, 26, 35, 240 });
-        if (font) {
-            J2DPrint fp = make_printer(font);
-            fp.initiate();
-            fp.setFontSize(11.0f, 11.0f);
-            fp.setCharColor(JUtility::TColor(135, 195, 255, 255));
-            if (DebugState::toastTimer > 0) {
-                DebugState::toastTimer--;
-                fp.print(winX + 10.0f, footY + 13.0f, 255, "%s", DebugState::lastActionMsg);
-            } else {
-                fp.print(winX + 10.0f, footY + 13.0f, 255, "L+R: Tab | L+DPad: Nav | L+A: Use | L+X: Midna");
-            }
-        }
-    }
-
-    restore_gx_defaults();
-}
-
-// ============================================================================
-// 7. NATIVE 2D DRAWLIST ENTRY (Zero Extra Hooks Required!)
-// ============================================================================
-
-class DebugOverlayDrawList final : public dDlst_base_c {
-public:
-    void draw() override {
-        if (!DebugState::bInitialized) return;
-        render_imgui_overlay();
-    }
-};
-
-static DebugOverlayDrawList g_overlayDrawList;
-
-// ============================================================================
-// 8. HOOK CALLBACKS & INPUT CONTROLS
-// ============================================================================
-
-static HookAction on_create_item_pre(ModContext*, void* args, void*, void*) {
-    if (DebugState::bHeartToRupee) {
-        int& itemNo = mods::arg_ref<int>(args, 1);
-        if (itemNo == dItemNo_HEART_e) itemNo = dItemNo_GREEN_RUPEE_e;
-    }
-    return HOOK_CONTINUE;
-}
-
-static void handle_controls() {
-    u32 held    = mDoCPd_c::getHold(PAD_1);
-    u32 trigger = mDoCPd_c::getTrig(PAD_1);
-
-    if (!(held & PAD_TRIGGER_L)) return;
-
-    if (trigger & PAD_BUTTON_START) {
-        DebugState::bMenuOpen = !DebugState::bMenuOpen;
-        return;
-    }
-
-    if (DebugState::bMoonJump && (held & PAD_TRIGGER_Z)) {
-        fopAc_ac_c* player = dComIfGp_getPlayer(0);
-        if (player) player->speed.y = 45.0f;
-    }
-
-    // Quick Midna spawn shortcut (L + X)
-    if (trigger & PAD_BUTTON_X) {
-        spawn_preset(0, 1);
-    }
-
-    if (!DebugState::bMenuOpen) return;
-
-    if (trigger & PAD_TRIGGER_R) {
-        DebugState::activeTab = (DebugState::activeTab + 1) % TAB_COUNT;
-        DebugState::cursorIndex = 0;
-    }
-    if (trigger & PAD_BUTTON_UP) {
-        DebugState::cursorIndex = (DebugState::cursorIndex + 3) % 4;
-    }
-    if (trigger & PAD_BUTTON_DOWN) {
-        DebugState::cursorIndex = (DebugState::cursorIndex + 1) % 4;
-    }
-
-    bool left  = (trigger & PAD_BUTTON_LEFT) != 0;
-    bool right = (trigger & PAD_BUTTON_RIGHT) != 0;
-    bool press = (trigger & PAD_BUTTON_A) != 0;
-
-    if (DebugState::activeTab == TAB_SPAWNER) {
-        if (DebugState::cursorIndex == 0) {
-            if (left)  DebugState::selectedPreset = (DebugState::selectedPreset - 1 + kPresetCount) % kPresetCount;
-            if (right || press) DebugState::selectedPreset = (DebugState::selectedPreset + 1) % kPresetCount;
-        } else if (DebugState::cursorIndex == 1) {
-            if (left && DebugState::spawnDistance > 100) DebugState::spawnDistance -= 50;
-            if (right && DebugState::spawnDistance < 800) DebugState::spawnDistance += 50;
-        } else if (DebugState::cursorIndex == 2) {
-            if (left && DebugState::spawnCount > 1) DebugState::spawnCount--;
-            if (right && DebugState::spawnCount < 8) DebugState::spawnCount++;
-        } else if (DebugState::cursorIndex == 3 && press) {
-            spawn_preset(DebugState::selectedPreset, DebugState::spawnCount);
-        }
-    }
-    else if (DebugState::activeTab == TAB_HITBOXES && (left || right || press)) {
-        if (DebugState::cursorIndex == 0) DebugState::bShowHitboxes      = !DebugState::bShowHitboxes;
-        if (DebugState::cursorIndex == 1) DebugState::bShowEnemyBoxes    = !DebugState::bShowEnemyBoxes;
-        if (DebugState::cursorIndex == 2) DebugState::bShowFriendlyBoxes = !DebugState::bShowFriendlyBoxes;
-        if (DebugState::cursorIndex == 3) DebugState::bShowLabelsAndHP   = !DebugState::bShowLabelsAndHP;
-    }
-    else if (DebugState::activeTab == TAB_PLAYER && (left || right || press)) {
-        if (DebugState::cursorIndex == 0) DebugState::bGodMode      = !DebugState::bGodMode;
-        if (DebugState::cursorIndex == 1) DebugState::bInfiniteAmmo = !DebugState::bInfiniteAmmo;
-        if (DebugState::cursorIndex == 2) DebugState::bMoonJump     = !DebugState::bMoonJump;
-        if (DebugState::cursorIndex == 3) DebugState::bSuperSpeed   = !DebugState::bSuperSpeed;
-    }
-}
-
-// ============================================================================
-// 9. MOD LIFECYCLE EXPORTS
-// ============================================================================
-
-extern "C" {
-
-MOD_EXPORT ModResult mod_initialize(ModError*) {
-    mods::hook::add_pre<CreateItem>(on_create_item_pre);
-    DebugState::bInitialized = true;
-    mods::log::info("[Dusklight Debugger] Initialized cleanly via dComIfGd_set2DOpa!");
-    return MOD_OK;
-}
-
-MOD_EXPORT ModResult mod_update(ModError*) {
-    if (!DebugState::bInitialized) return MOD_OK;
-
-    handle_controls();
-
-    if (DebugState::bGodMode) {
-        dComIfGs_setLife(dComIfGs_getMaxLife());
-        dComIfGs_setMagic(dComIfGs_getMaxMagic());
-    }
-    if (DebugState::bInfiniteAmmo) {
-        dComIfGs_setArrowNum(dComIfGs_getArrowMax());
-    }
-    if (DebugState::bSuperSpeed) {
-        fopAc_ac_c* player = dComIfGp_getPlayer(0);
-        if (player && player->speedF > 5.0f && player->speedF < 42.0f) {
-            player->speedF = 42.0f;
-        }
-    }
-
-    // Queue our 2D overlay & hitboxes into Twilight Princess's official 2D draw list
-    dComIfGd_set2DOpa(&g_overlayDrawList);
-
-    return MOD_OK;
-}
-
-MOD_EXPORT ModResult mod_shutdown(ModError*) {
-    DebugState::bInitialized  = false;
-    DebugState::bShowHitboxes = false;
-    DebugState::bMenuOpen     = false;
-    return MOD_OK;
-}
-
-} // extern "C"
