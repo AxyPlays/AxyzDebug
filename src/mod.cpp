@@ -130,8 +130,8 @@ static void spawn_actor_cluster(const char* stageObjName, const char* displayLab
         roomNo = fopAcM_GetRoomNo(player);
     }
 
-    // Center cluster on locked-on Z-Target actor if available, otherwise in front of Link
-    fopAc_ac_c* targetActor = atLockedTarget ? dComIfGp_getAttention().LockonTarget(0) : nullptr;
+    dAttention_c* attention = dComIfGp_getAttention();
+    fopAc_ac_c* targetActor = (atLockedTarget && attention) ? attention->LockonTarget(0) : nullptr;
     cXyz basePos = player->current.pos;
     s16 baseAngle = player->shape_angle.y;
 
@@ -151,7 +151,7 @@ static void spawn_actor_cluster(const char* stageObjName, const char* displayLab
             spawnPos.x += spread * cM_ssin(ringAngle);
             spawnPos.z += spread * cM_scos(ringAngle);
         }
-        spawnPos.y += 25.0f; // Drop slightly above ground so bombs & cuccos land cleanly
+        spawnPos.y += 25.0f;
 
         csXyz spawnAngle(0, static_cast<s16>(baseAngle + 0x8000), 0);
         fpc_ProcID procId = fopAcM_create(
@@ -318,8 +318,8 @@ static void* draw_actor_projected_hitbox_cb(void* actorPtr, void* ctxPtr) {
     f32 top  = syHead;
 
     GXColor borderCol = isEnemy
-        ? GXColor{ 255, 55, 55, 245 }     // Red: Enemy Hurt/Hitbox
-        : GXColor{ 50, 235, 115, 235 };   // Green: Link / Midna / NPC
+        ? GXColor{ 255, 55, 55, 245 }
+        : GXColor{ 50, 235, 115, 235 };
     GXColor fillCol = isEnemy
         ? GXColor{ 255, 40, 40, 35 }
         : GXColor{ 40, 235, 110, 28 };
@@ -472,3 +472,204 @@ static void render_imgui_overlay() {
 
         // Tab Contents
         f32 itemX = winX + 12.0f;
+        f32 itemW = winW - 24.0f;
+        f32 rowY  = tabY + 27.0f;
+        f32 stepY = 23.0f;
+
+        if (DebugState::activeTab == TAB_SPAWNER) {
+            if (DebugState::cursorIndex == 0) {
+                draw_filled_rect(itemX - 4.0f, rowY - 2.0f, itemW + 8.0f, 19.0f, GXColor{ 41, 74, 122, 180 });
+            }
+            draw_filled_rect(itemX, rowY, 160.0f, 15.0f, GXColor{ 28, 42, 62, 240 });
+            draw_outline_rect(itemX, rowY, 160.0f, 15.0f, 1.0f, GXColor{ 75, 130, 195, 220 });
+            if (font) {
+                J2DPrint p = make_printer(font);
+                p.initiate();
+                p.setFontSize(12.5f, 12.5f);
+                p.setCharColor(JUtility::TColor(240, 245, 255, 255));
+                p.print(itemX + 6.0f, rowY + 12.0f, 255, "< %s >", kSpawnPresets[DebugState::selectedPreset].label);
+                p.print(itemX + 168.0f, rowY + 12.0f, 255, "Entity");
+            }
+
+            draw_imgui_slider(font, itemX, rowY + stepY * 1, itemW, "Distance", DebugState::spawnDistance, 100, 800, DebugState::cursorIndex == 1);
+            draw_imgui_slider(font, itemX, rowY + stepY * 2, itemW, "Count", DebugState::spawnCount, 1, 15, DebugState::cursorIndex == 2);
+            draw_imgui_button(font, itemX, rowY + stepY * 3, itemW, "Spawn Selected (L+D-Pad Right)", DebugState::cursorIndex == 3);
+        }
+        else if (DebugState::activeTab == TAB_HITBOXES) {
+            draw_imgui_checkbox(font, itemX, rowY + stepY * 0, itemW, "Enable Hitbox Overlay", DebugState::bShowHitboxes, DebugState::cursorIndex == 0);
+            draw_imgui_checkbox(font, itemX, rowY + stepY * 1, itemW, "Enemy Hurt/Hitboxes (Red)", DebugState::bShowEnemyBoxes, DebugState::cursorIndex == 1);
+            draw_imgui_checkbox(font, itemX, rowY + stepY * 2, itemW, "Friendly / Midna (Green)", DebugState::bShowFriendlyBoxes, DebugState::cursorIndex == 2);
+            draw_imgui_checkbox(font, itemX, rowY + stepY * 3, itemW, "Show Actor ID & HP Tags", DebugState::bShowLabelsAndHP, DebugState::cursorIndex == 3);
+        }
+        else if (DebugState::activeTab == TAB_PLAYER) {
+            draw_imgui_checkbox(font, itemX, rowY + stepY * 0, itemW, "God Mode (Full HP/Magic)", DebugState::bGodMode, DebugState::cursorIndex == 0);
+            draw_imgui_checkbox(font, itemX, rowY + stepY * 1, itemW, "Infinite Arrows", DebugState::bInfiniteAmmo, DebugState::cursorIndex == 1);
+            draw_imgui_checkbox(font, itemX, rowY + stepY * 2, itemW, "Moon Jump (Hold L+Z)", DebugState::bMoonJump, DebugState::cursorIndex == 2);
+            draw_imgui_checkbox(font, itemX, rowY + stepY * 3, itemW, "Target+A:10 Bombs | +B:15 Cucco", DebugState::bTargetSpamChaos, DebugState::cursorIndex == 3);
+        }
+
+        // Status Footer Bar
+        f32 footY = bodyY + bodyH - 22.0f;
+        draw_filled_rect(winX + 4.0f, footY, winW - 8.0f, 18.0f, GXColor{ 22, 26, 35, 240 });
+        if (font) {
+            J2DPrint fp = make_printer(font);
+            fp.initiate();
+            fp.setFontSize(11.0f, 11.0f);
+            fp.setCharColor(JUtility::TColor(135, 195, 255, 255));
+            if (DebugState::toastTimer > 0) {
+                DebugState::toastTimer--;
+                fp.print(winX + 10.0f, footY + 13.0f, 255, "%s", DebugState::lastActionMsg);
+            } else {
+                fp.print(winX + 10.0f, footY + 13.0f, 255, "Target+A: 10 Bombs | Target+B: 15 Cuccos");
+            }
+        }
+    }
+
+    restore_gx_defaults();
+}
+
+// ============================================================================
+// 7. NATIVE 2D DRAWLIST ENTRY
+// ============================================================================
+
+class DebugOverlayDrawList final : public dDlst_base_c {
+public:
+    void draw() override {
+        if (!DebugState::bInitialized) return;
+        render_imgui_overlay();
+    }
+};
+
+static DebugOverlayDrawList g_overlayDrawList;
+
+// ============================================================================
+// 8. HOOK CALLBACKS & INPUT CONTROLS
+// ============================================================================
+
+static HookAction on_create_item_pre(ModContext*, void* args, void*, void*) {
+    if (DebugState::bHeartToRupee) {
+        int& itemNo = mods::arg_ref<int>(args, 1);
+        if (itemNo == dItemNo_HEART_e) itemNo = dItemNo_GREEN_RUPEE_e;
+    }
+    return HOOK_CONTINUE;
+}
+
+static void handle_controls() {
+    u32 held    = mDoCPd_c::getHold(PAD_1);
+    u32 trigger = mDoCPd_c::getTrig(PAD_1);
+
+    if (!(held & PAD_TRIGGER_L)) return;
+
+    if (DebugState::bTargetSpamChaos) {
+        if (trigger & PAD_BUTTON_A) {
+            spawn_actor_cluster("Bomb", "Bombs", 0x00000000, 10, true);
+        }
+        if (trigger & PAD_BUTTON_B) {
+            spawn_actor_cluster("Ni", "Cuccos", 0x00000000, 15, true);
+        }
+    }
+
+    if (trigger & PAD_BUTTON_START) {
+        DebugState::bMenuOpen = !DebugState::bMenuOpen;
+        return;
+    }
+
+    if (DebugState::bMoonJump && (held & PAD_TRIGGER_Z)) {
+        fopAc_ac_c* player = dComIfGp_getPlayer(0);
+        if (player) player->speed.y = 45.0f;
+    }
+
+    if (trigger & PAD_BUTTON_X) {
+        spawn_preset(0, 1);
+    }
+
+    if (!DebugState::bMenuOpen) return;
+
+    if (trigger & PAD_TRIGGER_R) {
+        DebugState::activeTab = (DebugState::activeTab + 1) % TAB_COUNT;
+        DebugState::cursorIndex = 0;
+    }
+    if (trigger & PAD_BUTTON_UP) {
+        DebugState::cursorIndex = (DebugState::cursorIndex + 3) % 4;
+    }
+    if (trigger & PAD_BUTTON_DOWN) {
+        DebugState::cursorIndex = (DebugState::cursorIndex + 1) % 4;
+    }
+
+    bool left  = (trigger & PAD_BUTTON_LEFT) != 0;
+    bool right = (trigger & PAD_BUTTON_RIGHT) != 0;
+    bool press = (trigger & PAD_BUTTON_Y) != 0;
+
+    if (DebugState::activeTab == TAB_SPAWNER) {
+        if (DebugState::cursorIndex == 0) {
+            if (left)  DebugState::selectedPreset = (DebugState::selectedPreset - 1 + kPresetCount) % kPresetCount;
+            if (right || press) DebugState::selectedPreset = (DebugState::selectedPreset + 1) % kPresetCount;
+        } else if (DebugState::cursorIndex == 1) {
+            if (left && DebugState::spawnDistance > 100) DebugState::spawnDistance -= 50;
+            if (right && DebugState::spawnDistance < 800) DebugState::spawnDistance += 50;
+        } else if (DebugState::cursorIndex == 2) {
+            if (left && DebugState::spawnCount > 1) DebugState::spawnCount--;
+            if (right && DebugState::spawnCount < 15) DebugState::spawnCount++;
+        } else if (DebugState::cursorIndex == 3 && (right || press)) {
+            spawn_preset(DebugState::selectedPreset, DebugState::spawnCount);
+        }
+    }
+    else if (DebugState::activeTab == TAB_HITBOXES && (left || right || press)) {
+        if (DebugState::cursorIndex == 0) DebugState::bShowHitboxes      = !DebugState::bShowHitboxes;
+        if (DebugState::cursorIndex == 1) DebugState::bShowEnemyBoxes    = !DebugState::bShowEnemyBoxes;
+        if (DebugState::cursorIndex == 2) DebugState::bShowFriendlyBoxes = !DebugState::bShowFriendlyBoxes;
+        if (DebugState::cursorIndex == 3) DebugState::bShowLabelsAndHP   = !DebugState::bShowLabelsAndHP;
+    }
+    else if (DebugState::activeTab == TAB_PLAYER && (left || right || press)) {
+        if (DebugState::cursorIndex == 0) DebugState::bGodMode         = !DebugState::bGodMode;
+        if (DebugState::cursorIndex == 1) DebugState::bInfiniteAmmo    = !DebugState::bInfiniteAmmo;
+        if (DebugState::cursorIndex == 2) DebugState::bMoonJump        = !DebugState::bMoonJump;
+        if (DebugState::cursorIndex == 3) DebugState::bTargetSpamChaos = !DebugState::bTargetSpamChaos;
+    }
+}
+
+// ============================================================================
+// 9. MOD LIFECYCLE EXPORTS
+// ============================================================================
+
+extern "C" {
+
+MOD_EXPORT ModResult mod_initialize(ModError*) {
+    mods::hook::add_pre<CreateItem>(on_create_item_pre);
+    DebugState::bInitialized = true;
+    mods::log::info("[Dusklight Debugger] Initialized! Target+A = 10 Bombs, Target+B = 15 Cuccos.");
+    return MOD_OK;
+}
+
+MOD_EXPORT ModResult mod_update(ModError*) {
+    if (!DebugState::bInitialized) return MOD_OK;
+
+    handle_controls();
+
+    if (DebugState::bGodMode) {
+        dComIfGs_setLife(dComIfGs_getMaxLife());
+        dComIfGs_setMagic(dComIfGs_getMaxMagic());
+    }
+    if (DebugState::bInfiniteAmmo) {
+        dComIfGs_setArrowNum(dComIfGs_getArrowMax());
+    }
+    if (DebugState::bSuperSpeed) {
+        fopAc_ac_c* player = dComIfGp_getPlayer(0);
+        if (player && player->speedF > 5.0f && player->speedF < 42.0f) {
+            player->speedF = 42.0f;
+        }
+    }
+
+    dComIfGd_set2DOpa(&g_overlayDrawList);
+
+    return MOD_OK;
+}
+
+MOD_EXPORT ModResult mod_shutdown(ModError*) {
+    DebugState::bInitialized  = false;
+    DebugState::bShowHitboxes = false;
+    DebugState::bMenuOpen     = false;
+    return MOD_OK;
+}
+
+} // extern "C"
