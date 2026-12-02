@@ -23,13 +23,21 @@ IMPORT_SERVICE(LogService, svc_log);
 IMPORT_SERVICE(HookService, svc_hook);
 
 // ============================================================================
-// 1. VERIFIED FUNCTION HOOKS
+// 1. VERIFIED FUNCTION HOOKS & PAD BIT DEFINITIONS
 // ============================================================================
 
 DEFINE_HOOK(fopAcM_createItem, CreateItem);
 
+// Standard Dolphin / Aurora / GameCube + Extended Stick-Click (L3 / R3) masks
+#ifndef PAD_BUTTON_L3
+#define PAD_BUTTON_L3 0x0040
+#endif
+#ifndef PAD_BUTTON_R3
+#define PAD_BUTTON_R3 0x0080
+#endif
+
 // ============================================================================
-// 2. SPAWNER PRESETS & DEBUGGER STATE
+// 2. SPAWNER PRESETS & ATTACHED SUMMON TRACKER
 // ============================================================================
 
 struct SpawnPreset {
@@ -54,46 +62,57 @@ static const SpawnPreset kSpawnPresets[] = {
 
 static constexpr int kPresetCount = static_cast<int>(sizeof(kSpawnPresets) / sizeof(kSpawnPresets[0]));
 
+struct AttachedSummon {
+    fpc_ProcID procId;
+    cXyz       localOffset; // Offset in Link's local space (X = right, Y = up, Z = forward)
+    s16        yawOffset;
+    bool       active;
+};
+
+static constexpr int kMaxAttachedSummons = 32;
+static AttachedSummon g_attachedSummons[kMaxAttachedSummons] = {};
+
 enum MenuTab : int {
-    TAB_SPAWNER = 0,
+    TAB_SUMMON = 0,
+    TAB_MODS,
     TAB_HITBOXES,
-    TAB_PLAYER,
     TAB_COUNT
 };
 
 static const char* kTabNames[TAB_COUNT] = {
-    "Spawner",
-    "Hitboxes",
-    "Player"
+    "Summon",
+    "Mods",
+    "Hitboxes"
 };
 
 namespace DebugState {
     bool bInitialized       = false;
-    bool bMenuOpen          = true;
-    int  activeTab          = TAB_SPAWNER;
+    bool bMenuOpen          = false; // Opens on L3 + R3 (or L + Start)
+    int  activeTab          = TAB_SUMMON;
     int  cursorIndex        = 0;
 
+    // Summoner Options
+    int  selectedPreset     = 0;
+    int  attachRadius       = 110;
+    int  attachHeight       = 35;
+    int  summonCount        = 1;
+
+    // Mod Toggles
+    bool bGodMode           = false;
+    bool bInfiniteAmmo      = false;
+    bool bMoonJump          = true;
+    bool bTargetSpamChaos   = true; // Target+A = 10 attached Bombs, Target+B = 15 attached Cuccos
+    bool bSuperSpeed        = false;
+    bool bHeartToRupee      = false;
+
     // Hitbox Visualizer
-    bool bShowHitboxes      = true;
+    bool bShowHitboxes      = false;
     bool bShowEnemyBoxes    = true;
     bool bShowFriendlyBoxes = true;
     bool bShowLabelsAndHP   = true;
 
-    // Entity Spawner
-    int  selectedPreset     = 0;
-    int  spawnDistance      = 250;
-    int  spawnCount         = 1;
-
-    // Player & World
-    bool bGodMode           = false;
-    bool bInfiniteAmmo      = false;
-    bool bMoonJump          = true;
-    bool bTargetSpamChaos   = true; // Hold Target (L) + A = 10 Bombs, + B = 15 Cuccos
-    bool bSuperSpeed        = false;
-    bool bHeartToRupee      = false;
-
     // Status Toast
-    char lastActionMsg[96]  = "Ready - Target+A: 10 Bombs | Target+B: 15 Cuccos";
+    char lastActionMsg[96]  = "Press L3+R3 (or L+Start) to open menu";
     int  toastTimer         = 240;
 }
 
@@ -106,22 +125,109 @@ static void set_status(const char* fmt, ...) {
 }
 
 // ============================================================================
-// 3. SAFE ENTITY SPAWNER (Menu & Target-Chaos Clusters)
+// 3. NON-INTERACTABLE PLAYER-ATTACHED SUMMON SYSTEM
 // ============================================================================
 
-static void spawn_actor_cluster(const char* stageObjName, const char* displayLabel, u32 params, int count, bool atLockedTarget) {
+static void clear_all_attached_summons() {
+    for (int i = 0; i < kMaxAttachedSummons; ++i) {
+        if (g_attachedSummons[i].active) {
+            fopAc_ac_c* actor = fopAcM_SearchByID(g_attachedSummons[i].procId);
+            if (actor) {
+                fopAcM_delete(actor);
+            }
+            g_attachedSummons[i].active = false;
+            g_attachedSummons[i].procId = fpcM_ERROR_PROCESS_ID_e;
+        }
+    }
+    set_status("Cleared all attached summons");
+}
+
+static void register_attached_summon(fpc_ProcID procId, const cXyz& localOffset, s16 yawOffset) {
+    // Find an empty slot, or recycle the oldest slot if full
+    int slot = -1;
+    for (int i = 0; i < kMaxAttachedSummons; ++i) {
+        if (!g_attachedSummons[i].active) {
+            slot = i;
+            break;
+        }
+    }
+    if (slot < 0) {
+        slot = 0;
+        if (g_attachedSummons[0].active) {
+            fopAc_ac_c* oldActor = fopAcM_SearchByID(g_attachedSummons[0].procId);
+            if (oldActor) {
+                fopAcM_delete(oldActor);
+            }
+        }
+    }
+
+    g_attachedSummons[slot].procId      = procId;
+    g_attachedSummons[slot].localOffset = localOffset;
+    g_attachedSummons[slot].yawOffset   = yawOffset;
+    g_attachedSummons[slot].active      = true;
+}
+
+static void neutralize_actor_interaction(fopAc_ac_c* actor) {
+    if (!actor) return;
+
+    // Strip target-lock, talk/grab prompts, and standard physical push flags
+    fopAcM_OffStatus(actor, fopAcStts_UNK_0x40000_e | fopAcStts_NOCULLEXEC_e);
+    actor->attention_info.flags = 0;
+    actor->speedF = 0.0f;
+    actor->speed.set(0.0f, 0.0f, 0.0f);
+    actor->gravity = 0.0f;
+}
+
+static void update_attached_summons() {
+    fopAc_ac_c* player = dComIfGp_getPlayer(0);
+    if (!player) return;
+
+    s16 playerYaw = player->shape_angle.y;
+    f32 sinYaw = cM_ssin(playerYaw);
+    f32 cosYaw = cM_scos(playerYaw);
+
+    for (int i = 0; i < kMaxAttachedSummons; ++i) {
+        if (!g_attachedSummons[i].active) continue;
+
+        fopAc_ac_c* actor = fopAcM_SearchByID(g_attachedSummons[i].procId);
+        if (!actor) {
+            g_attachedSummons[i].active = false;
+            continue;
+        }
+
+        // Keep summon purely visual/attached and non-interactable
+        neutralize_actor_interaction(actor);
+
+        // Rotate local offset into world space around Link
+        const cXyz& off = g_attachedSummons[i].localOffset;
+        cXyz worldPos;
+        worldPos.x = player->current.pos.x + (off.x * cosYaw + off.z * sinYaw);
+        worldPos.y = player->current.pos.y + off.y;
+        worldPos.z = player->current.pos.z + (-off.x * sinYaw + off.z * cosYaw);
+
+        actor->current.pos = worldPos;
+        actor->old.pos     = worldPos;
+        actor->home.pos    = worldPos;
+
+        s16 targetAngle = static_cast<s16>(playerYaw + g_attachedSummons[i].yawOffset);
+        actor->current.angle.y = targetAngle;
+        actor->shape_angle.y   = targetAngle;
+    }
+}
+
+static void summon_attached_cluster(const char* stageObjName, const char* displayLabel, u32 params, int count) {
     if (count < 1) count = 1;
-    if (count > 25) count = 25;
+    if (count > 20) count = 20;
 
     fopAc_ac_c* player = dComIfGp_getPlayer(0);
     if (!player) {
-        set_status("Load a save file before spawning!");
+        set_status("Load a save file first!");
         return;
     }
 
     dStage_objectNameInf* objInfo = dStage_searchName(stageObjName);
     if (!objInfo) {
-        set_status("Actor not in stage table: %s", stageObjName);
+        set_status("Not in stage table: %s", stageObjName);
         return;
     }
 
@@ -130,34 +236,40 @@ static void spawn_actor_cluster(const char* stageObjName, const char* displayLab
         roomNo = fopAcM_GetRoomNo(player);
     }
 
-    dAttention_c* attention = dComIfGp_getAttention();
-    fopAc_ac_c* targetActor = (atLockedTarget && attention) ? attention->LockonTarget(0) : nullptr;
-    cXyz basePos = player->current.pos;
-    s16 baseAngle = player->shape_angle.y;
-
-    if (targetActor) {
-        basePos = targetActor->current.pos;
-    } else {
-        basePos.x += static_cast<f32>(DebugState::spawnDistance) * cM_ssin(baseAngle);
-        basePos.z += static_cast<f32>(DebugState::spawnDistance) * cM_scos(baseAngle);
-    }
+    s16 playerYaw = player->shape_angle.y;
+    f32 sinYaw = cM_ssin(playerYaw);
+    f32 cosYaw = cM_scos(playerYaw);
 
     int spawned = 0;
     for (int i = 0; i < count; ++i) {
-        cXyz spawnPos = basePos;
-        if (count > 1) {
+        // Compute local offset around Link (arc or full ring)
+        cXyz localOffset;
+        if (count == 1) {
+            localOffset.set(
+                static_cast<f32>(DebugState::attachRadius) * 0.65f,
+                static_cast<f32>(DebugState::attachHeight),
+                static_cast<f32>(DebugState::attachRadius) * 0.55f
+            );
+        } else {
             s16 ringAngle = static_cast<s16>((i * 0x10000) / count);
-            f32 spread = (count >= 10) ? 75.0f : 55.0f;
-            spawnPos.x += spread * cM_ssin(ringAngle);
-            spawnPos.z += spread * cM_scos(ringAngle);
+            f32 rad = static_cast<f32>(DebugState::attachRadius);
+            localOffset.set(
+                rad * cM_ssin(ringAngle),
+                static_cast<f32>(DebugState::attachHeight),
+                rad * cM_scos(ringAngle)
+            );
         }
-        spawnPos.y += 25.0f;
 
-        csXyz spawnAngle(0, static_cast<s16>(baseAngle + 0x8000), 0);
+        cXyz worldPos;
+        worldPos.x = player->current.pos.x + (localOffset.x * cosYaw + localOffset.z * sinYaw);
+        worldPos.y = player->current.pos.y + localOffset.y;
+        worldPos.z = player->current.pos.z + (-localOffset.x * sinYaw + localOffset.z * cosYaw);
+
+        csXyz spawnAngle(0, playerYaw, 0);
         fpc_ProcID procId = fopAcM_create(
             objInfo->procname,
             params,
-            &spawnPos,
+            &worldPos,
             roomNo,
             &spawnAngle,
             nullptr,
@@ -165,26 +277,27 @@ static void spawn_actor_cluster(const char* stageObjName, const char* displayLab
         );
 
         if (procId != fpcM_ERROR_PROCESS_ID_e) {
+            register_attached_summon(procId, localOffset, 0);
             spawned++;
         }
     }
 
     if (spawned > 0) {
-        set_status("Spawned %dx %s!", spawned, displayLabel);
-        mods::log::info("[Dusklight Debugger] Spawned %dx %s", spawned, displayLabel);
+        set_status("Attached %dx %s to Link!", spawned, displayLabel);
+        mods::log::info("[Dusklight Debugger] Attached %dx %s", spawned, displayLabel);
     } else {
-        set_status("Spawn failed for %s", displayLabel);
+        set_status("Failed to summon %s", displayLabel);
     }
 }
 
-static void spawn_preset(int presetIdx, int count) {
+static void summon_selected_preset(int presetIdx, int count) {
     if (presetIdx < 0 || presetIdx >= kPresetCount) presetIdx = 0;
     const SpawnPreset& preset = kSpawnPresets[presetIdx];
-    spawn_actor_cluster(preset.stageObjName, preset.label, preset.params, count, false);
+    summon_attached_cluster(preset.stageObjName, preset.label, preset.params, count);
 }
 
 // ============================================================================
-// 4. GX / J2D RENDERING PRIMITIVES (State-Safe)
+// 4. GX / J2D RENDERING PRIMITIVES
 // ============================================================================
 
 static void setup_2d_gx() {
@@ -328,13 +441,6 @@ static void* draw_actor_projected_hitbox_cb(void* actorPtr, void* ctxPtr) {
     draw_outline_rect(left, top, boxW, boxH, 2.0f, borderCol);
     draw_line_2d(sxFoot - 4.0f, syFoot, sxFoot + 4.0f, syFoot, 1.5f, borderCol);
 
-    if (isEnemy) {
-        f32 coreW = boxW * 0.55f;
-        f32 coreH = boxH * 0.55f;
-        draw_outline_rect(sxFoot - coreW * 0.5f, top + (boxH - coreH) * 0.5f, coreW, coreH, 1.5f,
-            GXColor{ 255, 210, 45, 235 });
-    }
-
     if (DebugState::bShowLabelsAndHP && ctx->font && top > 14.0f && top < 470.0f) {
         J2DPrint label = make_printer(ctx->font);
         label.initiate();
@@ -424,10 +530,16 @@ static void render_imgui_overlay() {
         }
     }
 
-    // 2. Floating ImGui-Style Window
+    // Only draw the floating picker window when toggled open via L3+R3
+    if (!DebugState::bMenuOpen) {
+        restore_gx_defaults();
+        return;
+    }
+
+    // 2. Floating ImGui-Style Mod & Summon Picker Window
     const f32 winX = 16.0f;
     const f32 winY = 16.0f;
-    const f32 winW = 290.0f;
+    const f32 winW = 295.0f;
     const f32 titleH = 22.0f;
 
     draw_filled_rect(winX, winY, winW, titleH, GXColor{ 26, 56, 96, 245 });
@@ -439,89 +551,90 @@ static void render_imgui_overlay() {
         title.initiate();
         title.setFontSize(13.0f, 13.0f);
         title.setCharColor(JUtility::TColor(245, 248, 255, 255));
-        title.print(winX + 21.0f, winY + 16.0f, 255, "Dusklight Debugger  [L+Start]");
+        title.print(winX + 21.0f, winY + 16.0f, 255, "Dusklight Mod Picker  [L3+R3]");
     }
 
-    if (DebugState::bMenuOpen) {
-        const f32 bodyY = winY + titleH;
-        const f32 bodyH = 168.0f;
+    const f32 bodyY = winY + titleH;
+    const f32 bodyH = 191.0f;
 
-        draw_filled_rect(winX, bodyY, winW, bodyH, GXColor{ 15, 17, 22, 232 });
-        draw_outline_rect(winX, bodyY, winW, bodyH, 1.0f, GXColor{ 65, 85, 115, 220 });
+    draw_filled_rect(winX, bodyY, winW, bodyH, GXColor{ 15, 17, 22, 235 });
+    draw_outline_rect(winX, bodyY, winW, bodyH, 1.0f, GXColor{ 65, 85, 115, 220 });
 
-        // TabBar
-        f32 tabY = bodyY + 4.0f;
-        f32 tabW = (winW - 16.0f) / static_cast<f32>(TAB_COUNT);
-        for (int t = 0; t < TAB_COUNT; ++t) {
-            f32 tx = winX + 8.0f + t * tabW;
-            bool active = (t == DebugState::activeTab);
-            GXColor tCol = active ? GXColor{ 52, 115, 190, 250 } : GXColor{ 28, 34, 46, 230 };
-            draw_filled_rect(tx, tabY, tabW - 2.0f, 19.0f, tCol);
-            if (active) {
-                draw_filled_rect(tx, tabY + 17.0f, tabW - 2.0f, 2.0f, GXColor{ 100, 180, 255, 255 });
-            }
-            if (font) {
-                J2DPrint tp = make_printer(font);
-                tp.initiate();
-                tp.setFontSize(12.5f, 12.5f);
-                tp.setCharColor(active ? JUtility::TColor(255, 255, 255, 255) : JUtility::TColor(165, 175, 190, 255));
-                tp.print(tx + 12.0f, tabY + 14.0f, 255, "%s", kTabNames[t]);
-            }
+    // TabBar
+    f32 tabY = bodyY + 4.0f;
+    f32 tabW = (winW - 16.0f) / static_cast<f32>(TAB_COUNT);
+    for (int t = 0; t < TAB_COUNT; ++t) {
+        f32 tx = winX + 8.0f + t * tabW;
+        bool active = (t == DebugState::activeTab);
+        GXColor tCol = active ? GXColor{ 52, 115, 190, 250 } : GXColor{ 28, 34, 46, 230 };
+        draw_filled_rect(tx, tabY, tabW - 2.0f, 19.0f, tCol);
+        if (active) {
+            draw_filled_rect(tx, tabY + 17.0f, tabW - 2.0f, 2.0f, GXColor{ 100, 180, 255, 255 });
         }
-        draw_line_2d(winX + 6.0f, tabY + 20.0f, winX + winW - 6.0f, tabY + 20.0f, 1.0f, GXColor{ 52, 115, 190, 240 });
-
-        // Tab Contents
-        f32 itemX = winX + 12.0f;
-        f32 itemW = winW - 24.0f;
-        f32 rowY  = tabY + 27.0f;
-        f32 stepY = 23.0f;
-
-        if (DebugState::activeTab == TAB_SPAWNER) {
-            if (DebugState::cursorIndex == 0) {
-                draw_filled_rect(itemX - 4.0f, rowY - 2.0f, itemW + 8.0f, 19.0f, GXColor{ 41, 74, 122, 180 });
-            }
-            draw_filled_rect(itemX, rowY, 160.0f, 15.0f, GXColor{ 28, 42, 62, 240 });
-            draw_outline_rect(itemX, rowY, 160.0f, 15.0f, 1.0f, GXColor{ 75, 130, 195, 220 });
-            if (font) {
-                J2DPrint p = make_printer(font);
-                p.initiate();
-                p.setFontSize(12.5f, 12.5f);
-                p.setCharColor(JUtility::TColor(240, 245, 255, 255));
-                p.print(itemX + 6.0f, rowY + 12.0f, 255, "< %s >", kSpawnPresets[DebugState::selectedPreset].label);
-                p.print(itemX + 168.0f, rowY + 12.0f, 255, "Entity");
-            }
-
-            draw_imgui_slider(font, itemX, rowY + stepY * 1, itemW, "Distance", DebugState::spawnDistance, 100, 800, DebugState::cursorIndex == 1);
-            draw_imgui_slider(font, itemX, rowY + stepY * 2, itemW, "Count", DebugState::spawnCount, 1, 15, DebugState::cursorIndex == 2);
-            draw_imgui_button(font, itemX, rowY + stepY * 3, itemW, "Spawn Selected (L+D-Pad Right)", DebugState::cursorIndex == 3);
-        }
-        else if (DebugState::activeTab == TAB_HITBOXES) {
-            draw_imgui_checkbox(font, itemX, rowY + stepY * 0, itemW, "Enable Hitbox Overlay", DebugState::bShowHitboxes, DebugState::cursorIndex == 0);
-            draw_imgui_checkbox(font, itemX, rowY + stepY * 1, itemW, "Enemy Hurt/Hitboxes (Red)", DebugState::bShowEnemyBoxes, DebugState::cursorIndex == 1);
-            draw_imgui_checkbox(font, itemX, rowY + stepY * 2, itemW, "Friendly / Midna (Green)", DebugState::bShowFriendlyBoxes, DebugState::cursorIndex == 2);
-            draw_imgui_checkbox(font, itemX, rowY + stepY * 3, itemW, "Show Actor ID & HP Tags", DebugState::bShowLabelsAndHP, DebugState::cursorIndex == 3);
-        }
-        else if (DebugState::activeTab == TAB_PLAYER) {
-            draw_imgui_checkbox(font, itemX, rowY + stepY * 0, itemW, "God Mode (Full HP/Magic)", DebugState::bGodMode, DebugState::cursorIndex == 0);
-            draw_imgui_checkbox(font, itemX, rowY + stepY * 1, itemW, "Infinite Arrows", DebugState::bInfiniteAmmo, DebugState::cursorIndex == 1);
-            draw_imgui_checkbox(font, itemX, rowY + stepY * 2, itemW, "Moon Jump (Hold L+Z)", DebugState::bMoonJump, DebugState::cursorIndex == 2);
-            draw_imgui_checkbox(font, itemX, rowY + stepY * 3, itemW, "Target+A:10 Bombs | +B:15 Cucco", DebugState::bTargetSpamChaos, DebugState::cursorIndex == 3);
-        }
-
-        // Status Footer Bar
-        f32 footY = bodyY + bodyH - 22.0f;
-        draw_filled_rect(winX + 4.0f, footY, winW - 8.0f, 18.0f, GXColor{ 22, 26, 35, 240 });
         if (font) {
-            J2DPrint fp = make_printer(font);
-            fp.initiate();
-            fp.setFontSize(11.0f, 11.0f);
-            fp.setCharColor(JUtility::TColor(135, 195, 255, 255));
-            if (DebugState::toastTimer > 0) {
-                DebugState::toastTimer--;
-                fp.print(winX + 10.0f, footY + 13.0f, 255, "%s", DebugState::lastActionMsg);
-            } else {
-                fp.print(winX + 10.0f, footY + 13.0f, 255, "Target+A: 10 Bombs | Target+B: 15 Cuccos");
-            }
+            J2DPrint tp = make_printer(font);
+            tp.initiate();
+            tp.setFontSize(12.5f, 12.5f);
+            tp.setCharColor(active ? JUtility::TColor(255, 255, 255, 255) : JUtility::TColor(165, 175, 190, 255));
+            tp.print(tx + 12.0f, tabY + 14.0f, 255, "%s", kTabNames[t]);
+        }
+    }
+    draw_line_2d(winX + 6.0f, tabY + 20.0f, winX + winW - 6.0f, tabY + 20.0f, 1.0f, GXColor{ 52, 115, 190, 240 });
+
+    // Tab Contents (5 rows per tab)
+    f32 itemX = winX + 12.0f;
+    f32 itemW = winW - 24.0f;
+    f32 rowY  = tabY + 27.0f;
+    f32 stepY = 23.0f;
+
+    if (DebugState::activeTab == TAB_SUMMON) {
+        if (DebugState::cursorIndex == 0) {
+            draw_filled_rect(itemX - 4.0f, rowY - 2.0f, itemW + 8.0f, 19.0f, GXColor{ 41, 74, 122, 180 });
+        }
+        draw_filled_rect(itemX, rowY, 165.0f, 15.0f, GXColor{ 28, 42, 62, 240 });
+        draw_outline_rect(itemX, rowY, 165.0f, 15.0f, 1.0f, GXColor{ 75, 130, 195, 220 });
+        if (font) {
+            J2DPrint p = make_printer(font);
+            p.initiate();
+            p.setFontSize(12.5f, 12.5f);
+            p.setCharColor(JUtility::TColor(240, 245, 255, 255));
+            p.print(itemX + 6.0f, rowY + 12.0f, 255, "< %s >", kSpawnPresets[DebugState::selectedPreset].label);
+            p.print(itemX + 173.0f, rowY + 12.0f, 255, "Summon");
+        }
+
+        draw_imgui_slider(font, itemX, rowY + stepY * 1, itemW, "Orbit Radius", DebugState::attachRadius, 50, 300, DebugState::cursorIndex == 1);
+        draw_imgui_slider(font, itemX, rowY + stepY * 2, itemW, "Count", DebugState::summonCount, 1, 15, DebugState::cursorIndex == 2);
+        draw_imgui_button(font, itemX, rowY + stepY * 3, itemW, "Summon Attached to Link [A]", DebugState::cursorIndex == 3);
+        draw_imgui_button(font, itemX, rowY + stepY * 4, itemW, "Clear All Attached Summons [X]", DebugState::cursorIndex == 4);
+    }
+    else if (DebugState::activeTab == TAB_MODS) {
+        draw_imgui_checkbox(font, itemX, rowY + stepY * 0, itemW, "God Mode (Full HP/Magic)", DebugState::bGodMode, DebugState::cursorIndex == 0);
+        draw_imgui_checkbox(font, itemX, rowY + stepY * 1, itemW, "Infinite Arrows", DebugState::bInfiniteAmmo, DebugState::cursorIndex == 1);
+        draw_imgui_checkbox(font, itemX, rowY + stepY * 2, itemW, "Moon Jump (Hold L+Z)", DebugState::bMoonJump, DebugState::cursorIndex == 2);
+        draw_imgui_checkbox(font, itemX, rowY + stepY * 3, itemW, "Super Speed", DebugState::bSuperSpeed, DebugState::cursorIndex == 3);
+        draw_imgui_checkbox(font, itemX, rowY + stepY * 4, itemW, "Target+A:Bombs | +B:Cuccos", DebugState::bTargetSpamChaos, DebugState::cursorIndex == 4);
+    }
+    else if (DebugState::activeTab == TAB_HITBOXES) {
+        draw_imgui_checkbox(font, itemX, rowY + stepY * 0, itemW, "Enable Hitbox Overlay", DebugState::bShowHitboxes, DebugState::cursorIndex == 0);
+        draw_imgui_checkbox(font, itemX, rowY + stepY * 1, itemW, "Enemy Hitboxes (Red)", DebugState::bShowEnemyBoxes, DebugState::cursorIndex == 1);
+        draw_imgui_checkbox(font, itemX, rowY + stepY * 2, itemW, "Friendly / Attached (Green)", DebugState::bShowFriendlyBoxes, DebugState::cursorIndex == 2);
+        draw_imgui_checkbox(font, itemX, rowY + stepY * 3, itemW, "Show Actor ID & HP Tags", DebugState::bShowLabelsAndHP, DebugState::cursorIndex == 3);
+        draw_imgui_button(font, itemX, rowY + stepY * 4, itemW, "Clear Attached Summons", DebugState::cursorIndex == 4);
+    }
+
+    // Status Footer Bar
+    f32 footY = bodyY + bodyH - 22.0f;
+    draw_filled_rect(winX + 4.0f, footY, winW - 8.0f, 18.0f, GXColor{ 22, 26, 35, 240 });
+    if (font) {
+        J2DPrint fp = make_printer(font);
+        fp.initiate();
+        fp.setFontSize(11.0f, 11.0f);
+        fp.setCharColor(JUtility::TColor(135, 195, 255, 255));
+        if (DebugState::toastTimer > 0) {
+            DebugState::toastTimer--;
+            fp.print(winX + 10.0f, footY + 13.0f, 255, "%s", DebugState::lastActionMsg);
+        } else {
+            fp.print(winX + 10.0f, footY + 13.0f, 255, "L/R: Tab | DPad: Nav | A: Select | L3+R3: Close");
         }
     }
 
@@ -558,73 +671,88 @@ static void handle_controls() {
     u32 held    = mDoCPd_c::getHold(PAD_1);
     u32 trigger = mDoCPd_c::getTrig(PAD_1);
 
+    // 1. Toggle Menu with L3 + R3 (both analog sticks pressed) OR L + Start
+    bool l3r3Combo = ((held & (PAD_BUTTON_L3 | PAD_BUTTON_R3)) == (PAD_BUTTON_L3 | PAD_BUTTON_R3))
+                  && ((trigger & (PAD_BUTTON_L3 | PAD_BUTTON_R3)) != 0);
+    bool lStartCombo = ((held & PAD_TRIGGER_L) != 0) && ((trigger & PAD_BUTTON_START) != 0);
+
+    if (l3r3Combo || lStartCombo) {
+        DebugState::bMenuOpen = !DebugState::bMenuOpen;
+        return;
+    }
+
+    // 2. When the Mod & Summon Picker is OPEN, D-Pad / L / R / A / X control the menu directly
+    if (DebugState::bMenuOpen) {
+        if (trigger & (PAD_TRIGGER_R | PAD_BUTTON_R)) {
+            DebugState::activeTab = (DebugState::activeTab + 1) % TAB_COUNT;
+            DebugState::cursorIndex = 0;
+        }
+        if (trigger & (PAD_TRIGGER_L | PAD_BUTTON_L)) {
+            DebugState::activeTab = (DebugState::activeTab - 1 + TAB_COUNT) % TAB_COUNT;
+            DebugState::cursorIndex = 0;
+        }
+        if (trigger & PAD_BUTTON_UP) {
+            DebugState::cursorIndex = (DebugState::cursorIndex + 4) % 5;
+        }
+        if (trigger & PAD_BUTTON_DOWN) {
+            DebugState::cursorIndex = (DebugState::cursorIndex + 1) % 5;
+        }
+        if (trigger & PAD_BUTTON_X) {
+            clear_all_attached_summons();
+        }
+
+        bool left  = (trigger & PAD_BUTTON_LEFT) != 0;
+        bool right = (trigger & PAD_BUTTON_RIGHT) != 0;
+        bool press = (trigger & PAD_BUTTON_A) != 0;
+
+        if (DebugState::activeTab == TAB_SUMMON) {
+            if (DebugState::cursorIndex == 0) {
+                if (left)  DebugState::selectedPreset = (DebugState::selectedPreset - 1 + kPresetCount) % kPresetCount;
+                if (right || press) DebugState::selectedPreset = (DebugState::selectedPreset + 1) % kPresetCount;
+            } else if (DebugState::cursorIndex == 1) {
+                if (left && DebugState::attachRadius > 50) DebugState::attachRadius -= 15;
+                if (right && DebugState::attachRadius < 300) DebugState::attachRadius += 15;
+            } else if (DebugState::cursorIndex == 2) {
+                if (left && DebugState::summonCount > 1) DebugState::summonCount--;
+                if (right && DebugState::summonCount < 15) DebugState::summonCount++;
+            } else if (DebugState::cursorIndex == 3 && (right || press)) {
+                summon_selected_preset(DebugState::selectedPreset, DebugState::summonCount);
+            } else if (DebugState::cursorIndex == 4 && (right || press)) {
+                clear_all_attached_summons();
+            }
+        }
+        else if (DebugState::activeTab == TAB_MODS && (left || right || press)) {
+            if (DebugState::cursorIndex == 0) DebugState::bGodMode         = !DebugState::bGodMode;
+            if (DebugState::cursorIndex == 1) DebugState::bInfiniteAmmo    = !DebugState::bInfiniteAmmo;
+            if (DebugState::cursorIndex == 2) DebugState::bMoonJump        = !DebugState::bMoonJump;
+            if (DebugState::cursorIndex == 3) DebugState::bSuperSpeed      = !DebugState::bSuperSpeed;
+            if (DebugState::cursorIndex == 4) DebugState::bTargetSpamChaos = !DebugState::bTargetSpamChaos;
+        }
+        else if (DebugState::activeTab == TAB_HITBOXES && (left || right || press)) {
+            if (DebugState::cursorIndex == 0) DebugState::bShowHitboxes      = !DebugState::bShowHitboxes;
+            if (DebugState::cursorIndex == 1) DebugState::bShowEnemyBoxes    = !DebugState::bShowEnemyBoxes;
+            if (DebugState::cursorIndex == 2) DebugState::bShowFriendlyBoxes = !DebugState::bShowFriendlyBoxes;
+            if (DebugState::cursorIndex == 3) DebugState::bShowLabelsAndHP   = !DebugState::bShowLabelsAndHP;
+            if (DebugState::cursorIndex == 4) clear_all_attached_summons();
+        }
+        return;
+    }
+
+    // 3. Gameplay Shortcuts (when menu is closed and holding Z-Target / L-Trigger)
     if (!(held & PAD_TRIGGER_L)) return;
 
     if (DebugState::bTargetSpamChaos) {
         if (trigger & PAD_BUTTON_A) {
-            spawn_actor_cluster("Bomb", "Bombs", 0x00000000, 10, true);
+            summon_attached_cluster("Bomb", "Attached Bombs", 0x00000000, 10);
         }
         if (trigger & PAD_BUTTON_B) {
-            spawn_actor_cluster("Ni", "Cuccos", 0x00000000, 15, true);
+            summon_attached_cluster("Ni", "Attached Cuccos", 0x00000000, 15);
         }
-    }
-
-    if (trigger & PAD_BUTTON_START) {
-        DebugState::bMenuOpen = !DebugState::bMenuOpen;
-        return;
     }
 
     if (DebugState::bMoonJump && (held & PAD_TRIGGER_Z)) {
         fopAc_ac_c* player = dComIfGp_getPlayer(0);
         if (player) player->speed.y = 45.0f;
-    }
-
-    if (trigger & PAD_BUTTON_X) {
-        spawn_preset(0, 1);
-    }
-
-    if (!DebugState::bMenuOpen) return;
-
-    if (trigger & PAD_TRIGGER_R) {
-        DebugState::activeTab = (DebugState::activeTab + 1) % TAB_COUNT;
-        DebugState::cursorIndex = 0;
-    }
-    if (trigger & PAD_BUTTON_UP) {
-        DebugState::cursorIndex = (DebugState::cursorIndex + 3) % 4;
-    }
-    if (trigger & PAD_BUTTON_DOWN) {
-        DebugState::cursorIndex = (DebugState::cursorIndex + 1) % 4;
-    }
-
-    bool left  = (trigger & PAD_BUTTON_LEFT) != 0;
-    bool right = (trigger & PAD_BUTTON_RIGHT) != 0;
-    bool press = (trigger & PAD_BUTTON_Y) != 0;
-
-    if (DebugState::activeTab == TAB_SPAWNER) {
-        if (DebugState::cursorIndex == 0) {
-            if (left)  DebugState::selectedPreset = (DebugState::selectedPreset - 1 + kPresetCount) % kPresetCount;
-            if (right || press) DebugState::selectedPreset = (DebugState::selectedPreset + 1) % kPresetCount;
-        } else if (DebugState::cursorIndex == 1) {
-            if (left && DebugState::spawnDistance > 100) DebugState::spawnDistance -= 50;
-            if (right && DebugState::spawnDistance < 800) DebugState::spawnDistance += 50;
-        } else if (DebugState::cursorIndex == 2) {
-            if (left && DebugState::spawnCount > 1) DebugState::spawnCount--;
-            if (right && DebugState::spawnCount < 15) DebugState::spawnCount++;
-        } else if (DebugState::cursorIndex == 3 && (right || press)) {
-            spawn_preset(DebugState::selectedPreset, DebugState::spawnCount);
-        }
-    }
-    else if (DebugState::activeTab == TAB_HITBOXES && (left || right || press)) {
-        if (DebugState::cursorIndex == 0) DebugState::bShowHitboxes      = !DebugState::bShowHitboxes;
-        if (DebugState::cursorIndex == 1) DebugState::bShowEnemyBoxes    = !DebugState::bShowEnemyBoxes;
-        if (DebugState::cursorIndex == 2) DebugState::bShowFriendlyBoxes = !DebugState::bShowFriendlyBoxes;
-        if (DebugState::cursorIndex == 3) DebugState::bShowLabelsAndHP   = !DebugState::bShowLabelsAndHP;
-    }
-    else if (DebugState::activeTab == TAB_PLAYER && (left || right || press)) {
-        if (DebugState::cursorIndex == 0) DebugState::bGodMode         = !DebugState::bGodMode;
-        if (DebugState::cursorIndex == 1) DebugState::bInfiniteAmmo    = !DebugState::bInfiniteAmmo;
-        if (DebugState::cursorIndex == 2) DebugState::bMoonJump        = !DebugState::bMoonJump;
-        if (DebugState::cursorIndex == 3) DebugState::bTargetSpamChaos = !DebugState::bTargetSpamChaos;
     }
 }
 
@@ -637,7 +765,7 @@ extern "C" {
 MOD_EXPORT ModResult mod_initialize(ModError*) {
     mods::hook::add_pre<CreateItem>(on_create_item_pre);
     DebugState::bInitialized = true;
-    mods::log::info("[Dusklight Debugger] Initialized! Target+A = 10 Bombs, Target+B = 15 Cuccos.");
+    mods::log::info("[Dusklight Debugger] Loaded! Press L3+R3 to open Mod & Summon Picker.");
     return MOD_OK;
 }
 
@@ -645,6 +773,7 @@ MOD_EXPORT ModResult mod_update(ModError*) {
     if (!DebugState::bInitialized) return MOD_OK;
 
     handle_controls();
+    update_attached_summons();
 
     if (DebugState::bGodMode) {
         dComIfGs_setLife(dComIfGs_getMaxLife());
@@ -666,6 +795,7 @@ MOD_EXPORT ModResult mod_update(ModError*) {
 }
 
 MOD_EXPORT ModResult mod_shutdown(ModError*) {
+    clear_all_attached_summons();
     DebugState::bInitialized  = false;
     DebugState::bShowHitboxes = false;
     DebugState::bMenuOpen     = false;
