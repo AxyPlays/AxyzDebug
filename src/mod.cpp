@@ -5,7 +5,6 @@
 // Twilight Princess / Dusklight Headers
 #include "d/d_com_inf_game.h"
 #include "d/d_item_data.h"
-#include "d/cc/d_cc_d.h"
 #include "f_op/f_op_actor_mng.h"
 #include "f_op/f_op_actor_iter.h"
 #include "m_Do/m_Do_controller_pad.h"
@@ -22,7 +21,6 @@ IMPORT_SERVICE(HookService, svc_hook);
 // 1. HOOKS (Render 3D Hitboxes & 2D Menu during the actual graphics pass)
 // ============================================================================
 
-// Hook end of frame rendering so 3D GX lines & 2D menu draw on top of the game
 DEFINE_HOOK(mDoGph_BlankingON, EndFrameRender);
 DEFINE_HOOK(fopAcM_createItem, CreateItem);
 
@@ -64,15 +62,15 @@ static const char* kTabNames[TAB_COUNT] = {
 };
 
 namespace DebugState {
-    bool bMenuOpen            = true;   // Starts open so you see it immediately!
+    bool bMenuOpen            = true;
     int  activeTab            = TAB_SPAWNER;
     int  cursorIndex          = 0;
 
     // Hitbox settings
-    bool bShowHitboxes        = true;   // Enabled by default
-    bool bShowEnemyBoxes      = true;   // Red
-    bool bShowFriendlyBoxes   = true;   // Green
-    bool bShowCollisionCyls   = true;   // Real dCcD / actor radius & height
+    bool bShowHitboxes        = true;
+    bool bShowEnemyBoxes      = true;
+    bool bShowFriendlyBoxes   = true;
+    bool bShowCollisionCyls   = true;
 
     // Spawner settings
     int  selectedPresetIndex  = 0;
@@ -168,7 +166,6 @@ static void* render_actor_hitbox_cb(void* actorPtr, void*) {
     if (isEnemy && !DebugState::bShowEnemyBoxes) return nullptr;
     if (!isEnemy && !DebugState::bShowFriendlyBoxes) return nullptr;
 
-    // Extract actual cull/collision bounds from actor if set, otherwise scale-based bounds
     f32 radius = actor->cull.size.box.max.x;
     f32 height = actor->cull.size.box.max.y - actor->cull.size.box.min.y;
 
@@ -185,7 +182,6 @@ static void* render_actor_hitbox_cb(void* actorPtr, void*) {
 
     draw_wire_cylinder(actor->current.pos, radius, height, col);
 
-    // Draw inner attack/core cylinder in yellow for enemies
     if (isEnemy && DebugState::bShowCollisionCyls) {
         draw_wire_cylinder(actor->current.pos, radius * 0.6f, height * 0.85f, GXColor{ 255, 220, 40, 255 });
     }
@@ -195,9 +191,8 @@ static void* render_actor_hitbox_cb(void* actorPtr, void*) {
 
 static void render_all_hitboxes_3d() {
     if (!DebugState::bShowHitboxes) return;
-    if (!dComIfGp_getPlayer(0)) return; // Only draw when in-game
+    if (!dComIfGp_getPlayer(0)) return;
 
-    // Load the active 3D camera projection & view matrices
     view_class* view = dComIfGd_getView();
     if (!view) return;
 
@@ -216,14 +211,12 @@ static void render_all_hitboxes_3d() {
     GXSetTevOrder(GX_TEVSTAGE0, GX_TEXCOORD_NULL, GX_TEXMAP_NULL, GX_COLOR0A0);
     GXSetTevOp(GX_TEVSTAGE0, GX_PASSCLR);
 
-    // Disable depth write & draw on top so hitboxes show through walls/models
     GXSetZMode(GX_FALSE, GX_ALWAYS, GX_FALSE);
     GXSetBlendMode(GX_BM_BLEND, GX_BL_SRCALPHA, GX_BL_INVSRCALPHA, GX_LO_CLEAR);
     GXSetLineWidth(14, GX_TO_ZERO);
 
     fopAcIt_Judge(render_actor_hitbox_cb, nullptr);
 
-    // Restore depth testing so we don't break subsequent 2D/3D draws
     GXSetZMode(GX_TRUE, GX_LEQUAL, GX_TRUE);
 }
 
@@ -244,7 +237,6 @@ static void draw_rect_2d(f32 x, f32 y, f32 w, f32 h, const GXColor& col) {
 static void render_debug_menu_2d() {
     JUTFont* font = mDoExt_getMesgFont();
 
-    // Setup 2D Orthographic projection (640x480 virtual screen)
     J2DOrthoGraph ortho(0.0f, 0.0f, 640.0f, 480.0f, -1.0f, 1.0f);
     ortho.setPort();
 
@@ -260,7 +252,6 @@ static void render_debug_menu_2d() {
     GXSetZMode(GX_FALSE, GX_ALWAYS, GX_FALSE);
     GXSetBlendMode(GX_BM_BLEND, GX_BL_SRCALPHA, GX_BL_INVSRCALPHA, GX_LO_CLEAR);
 
-    // Always draw small status pill in top-left corner so you know the mod is loaded
     draw_rect_2d(14.0f, 14.0f, 225.0f, 22.0f, GXColor{ 15, 20, 30, 190 });
     if (font) {
         J2DPrint printer(font, 0.0f);
@@ -272,17 +263,14 @@ static void render_debug_menu_2d() {
 
     if (!DebugState::bMenuOpen) return;
 
-    // Main Menu Panel
     const f32 panelX = 14.0f;
     const f32 panelY = 40.0f;
     const f32 panelW = 290.0f;
     const f32 panelH = 225.0f;
 
-    // Panel Background & Border
     draw_rect_2d(panelX, panelY, panelW, panelH, GXColor{ 12, 16, 24, 215 });
     draw_rect_2d(panelX, panelY, panelW, 2.0f, GXColor{ 80, 200, 255, 255 });
 
-    // Tab Header Bar (SPAWNER | HITBOXES | PLAYER)
     f32 tabW = panelW / static_cast<f32>(TAB_COUNT);
     for (int t = 0; t < TAB_COUNT; ++t) {
         GXColor tabCol = (t == DebugState::activeTab)
@@ -291,7 +279,6 @@ static void render_debug_menu_2d() {
         draw_rect_2d(panelX + t * tabW, panelY + 2.0f, tabW - 1.0f, 24.0f, tabCol);
     }
 
-    // Highlight selected row
     f32 rowStartY = panelY + 34.0f;
     f32 rowHeight = 22.0f;
     draw_rect_2d(panelX + 6.0f, rowStartY + DebugState::cursorIndex * rowHeight, panelW - 12.0f, rowHeight - 2.0f,
@@ -303,7 +290,6 @@ static void render_debug_menu_2d() {
     text.initiate();
     text.setFontSize(14.0f, 14.0f);
 
-    // Draw Tab Labels
     for (int t = 0; t < TAB_COUNT; ++t) {
         text.setCharColor(t == DebugState::activeTab
             ? JUtility::TColor(255, 255, 255, 255)
@@ -311,7 +297,6 @@ static void render_debug_menu_2d() {
         text.print(panelX + t * tabW + 12.0f, panelY + 19.0f, kTabNames[t]);
     }
 
-    // Draw Active Tab Content
     text.setCharColor(JUtility::TColor(235, 240, 245, 255));
     f32 textX = panelX + 14.0f;
     f32 textY = rowStartY + 16.0f;
@@ -335,7 +320,6 @@ static void render_debug_menu_2d() {
         text.print(textX, textY + rowHeight * 3, "Heart->Rupee Drop: [%s]", DebugState::bHeartToRupee ? "ON" : "OFF");
     }
 
-    // Controls Footer
     text.setFontSize(11.5f, 11.5f);
     text.setCharColor(JUtility::TColor(150, 195, 220, 255));
     text.print(panelX + 10.0f, panelY + panelH - 10.0f, "L+D-Pad: Move | L+A: Select | L+R: Next Tab");
@@ -367,13 +351,11 @@ static void handle_menu_controls() {
 
     if (!(held & PAD_TRIGGER_L)) return;
 
-    // L + Start: Toggle On-Screen Menu
     if (trigger & PAD_BUTTON_START) {
         DebugState::bMenuOpen = !DebugState::bMenuOpen;
         return;
     }
 
-    // L + Z: Moon Jump
     if (DebugState::bMoonJump && (held & PAD_TRIGGER_Z)) {
         fopAc_ac_c* player = dComIfGp_getPlayer(0);
         if (player) player->speed.y = 45.0f;
@@ -381,13 +363,11 @@ static void handle_menu_controls() {
 
     if (!DebugState::bMenuOpen) return;
 
-    // L + R: Switch Tab (SPAWNER -> HITBOXES -> PLAYER)
     if (trigger & PAD_TRIGGER_R) {
         DebugState::activeTab = (DebugState::activeTab + 1) % TAB_COUNT;
         DebugState::cursorIndex = 0;
     }
 
-    // L + D-Pad Up/Down: Move Cursor
     if (trigger & PAD_BUTTON_UP) {
         DebugState::cursorIndex = (DebugState::cursorIndex + 3) % 4;
     }
@@ -395,7 +375,6 @@ static void handle_menu_controls() {
         DebugState::cursorIndex = (DebugState::cursorIndex + 1) % 4;
     }
 
-    // L + D-Pad Left/Right or L + A: Activate / Cycle Option
     bool left  = (trigger & PAD_BUTTON_LEFT) != 0;
     bool right = (trigger & PAD_BUTTON_RIGHT) != 0;
     bool press = (trigger & PAD_BUTTON_A) != 0;
@@ -411,7 +390,7 @@ static void handle_menu_controls() {
             spawn_selected_entity();
         } else if (DebugState::cursorIndex == 3 && press) {
             int prev = DebugState::selectedPresetIndex;
-            DebugState::selectedPresetIndex = 0; // Midna
+            DebugState::selectedPresetIndex = 0;
             spawn_selected_entity();
             DebugState::selectedPresetIndex = prev;
         }
@@ -429,7 +408,6 @@ static void handle_menu_controls() {
         if (DebugState::cursorIndex == 3) DebugState::bHeartToRupee   = !DebugState::bHeartToRupee;
     }
 
-    // Shortcut: L + X spawns Midna immediately from any tab
     if (trigger & PAD_BUTTON_X) {
         int prev = DebugState::selectedPresetIndex;
         DebugState::selectedPresetIndex = 0;
