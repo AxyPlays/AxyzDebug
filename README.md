@@ -8,7 +8,7 @@ for the full mod API: services, hooking game functions, asset overlays, and more
 
 > [!IMPORTANT]
 > This mods updates will take a 1-4 days 
-> The reason for this is we need to test if this is TE save for servers before use
+> The reason for this is we need to test if this is TE safe for servers before use
 > Any exsplicitc use will be reported to Fimmel and his team until further notice
 
 > [!IMPORTANT]
