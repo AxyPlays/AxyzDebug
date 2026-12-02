@@ -1,4 +1,4 @@
-Axys Debug Mod
+#Axys Debug Mod
 
 A standalone Debug Mod for [Dusklight](https://github.com/TwilitRealm/dusklight) mods.
 
