@@ -14,3 +14,5 @@ for the full mod API: services, hooking game functions, asset overlays, and more
 > [!IMPORTANT]
 > Generative AI was used to port the Old Dolphin patch for this mod into CPP
 > Aswell as the Banner artwork.
+
+<img width="3168" height="1344" alt="image" src="https://github.com/user-attachments/assets/068fa0ca-d0ad-4a04-836c-f48f144ad2c0" />
