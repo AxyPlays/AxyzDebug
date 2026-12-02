@@ -18,10 +18,10 @@ IMPORT_SERVICE(LogService, svc_log);
 IMPORT_SERVICE(HookService, svc_hook);
 
 // ============================================================================
-// 1. HOOKS (Render 3D Hitboxes & 2D Menu during the actual graphics pass)
+// 1. HOOKS (Confirmed linkable functions in d_com_inf_game.h & f_op_actor_mng.h)
 // ============================================================================
 
-DEFINE_HOOK(mDoGph_BlankingON, EndFrameRender);
+DEFINE_HOOK(dComIfGd_drawOpa, DrawOpaPass);
 DEFINE_HOOK(fopAcM_createItem, CreateItem);
 
 // ============================================================================
@@ -128,7 +128,7 @@ static void spawn_selected_entity() {
 }
 
 // ============================================================================
-// 4. WORKING 3D HITBOX RENDERER (Draws in active camera space)
+// 4. WORKING 3D HITBOX RENDERER
 // ============================================================================
 
 static void draw_wire_cylinder(const cXyz& pos, f32 radius, f32 height, const GXColor& col) {
@@ -252,25 +252,28 @@ static void render_debug_menu_2d() {
     GXSetZMode(GX_FALSE, GX_ALWAYS, GX_FALSE);
     GXSetBlendMode(GX_BM_BLEND, GX_BL_SRCALPHA, GX_BL_INVSRCALPHA, GX_LO_CLEAR);
 
-    draw_rect_2d(14.0f, 14.0f, 225.0f, 22.0f, GXColor{ 15, 20, 30, 190 });
+    // Top-left status bar
+    draw_rect_2d(14.0f, 14.0f, 240.0f, 22.0f, GXColor{ 15, 20, 30, 195 });
     if (font) {
         J2DPrint printer(font, 0.0f);
         printer.initiate();
         printer.setFontSize(13.0f, 13.0f);
         printer.setCharColor(JUtility::TColor(110, 235, 255, 255));
-        printer.print(20.0f, 29.0f, DebugState::bMenuOpen ? "DUSKLIGHT DEBUGGER [L+START: Hide]" : "DUSKLIGHT DEBUGGER [L+START: Menu]");
+        printer.print(20.0f, 29.0f, 255, "%s",
+            DebugState::bMenuOpen ? "DUSKLIGHT DEBUGGER [L+START: Hide]" : "DUSKLIGHT DEBUGGER [L+START: Menu]");
     }
 
     if (!DebugState::bMenuOpen) return;
 
     const f32 panelX = 14.0f;
     const f32 panelY = 40.0f;
-    const f32 panelW = 290.0f;
-    const f32 panelH = 225.0f;
+    const f32 panelW = 295.0f;
+    const f32 panelH = 165.0f;
 
     draw_rect_2d(panelX, panelY, panelW, panelH, GXColor{ 12, 16, 24, 215 });
     draw_rect_2d(panelX, panelY, panelW, 2.0f, GXColor{ 80, 200, 255, 255 });
 
+    // Tab Header Bar (SPAWNER | HITBOXES | PLAYER)
     f32 tabW = panelW / static_cast<f32>(TAB_COUNT);
     for (int t = 0; t < TAB_COUNT; ++t) {
         GXColor tabCol = (t == DebugState::activeTab)
@@ -279,6 +282,7 @@ static void render_debug_menu_2d() {
         draw_rect_2d(panelX + t * tabW, panelY + 2.0f, tabW - 1.0f, 24.0f, tabCol);
     }
 
+    // Active row highlight
     f32 rowStartY = panelY + 34.0f;
     f32 rowHeight = 22.0f;
     draw_rect_2d(panelX + 6.0f, rowStartY + DebugState::cursorIndex * rowHeight, panelW - 12.0f, rowHeight - 2.0f,
@@ -290,46 +294,48 @@ static void render_debug_menu_2d() {
     text.initiate();
     text.setFontSize(14.0f, 14.0f);
 
+    // Tab labels (Note: 3rd argument is u8 alpha = 255)
     for (int t = 0; t < TAB_COUNT; ++t) {
         text.setCharColor(t == DebugState::activeTab
             ? JUtility::TColor(255, 255, 255, 255)
             : JUtility::TColor(160, 175, 195, 255));
-        text.print(panelX + t * tabW + 12.0f, panelY + 19.0f, kTabNames[t]);
+        text.print(panelX + t * tabW + 12.0f, panelY + 19.0f, 255, "%s", kTabNames[t]);
     }
 
+    // Active tab rows
     text.setCharColor(JUtility::TColor(235, 240, 245, 255));
     f32 textX = panelX + 14.0f;
     f32 textY = rowStartY + 16.0f;
 
     if (DebugState::activeTab == TAB_SPAWNER) {
-        text.print(textX, textY + rowHeight * 0, "Entity: < %s >", kSpawnPresets[DebugState::selectedPresetIndex].label);
-        text.print(textX, textY + rowHeight * 1, "Distance: %d units", DebugState::spawnDistance);
-        text.print(textX, textY + rowHeight * 2, "[PRESS A] SPAWN ENTITY NOW");
-        text.print(textX, textY + rowHeight * 3, "[PRESS X] SPAWN MIDNA NOW");
+        text.print(textX, textY + rowHeight * 0, 255, "Entity: < %s >", kSpawnPresets[DebugState::selectedPresetIndex].label);
+        text.print(textX, textY + rowHeight * 1, 255, "Distance: %d units", DebugState::spawnDistance);
+        text.print(textX, textY + rowHeight * 2, 255, "[PRESS A] SPAWN ENTITY NOW");
+        text.print(textX, textY + rowHeight * 3, 255, "[PRESS X] SPAWN MIDNA NOW");
     }
     else if (DebugState::activeTab == TAB_HITBOXES) {
-        text.print(textX, textY + rowHeight * 0, "Master Hitboxes:   [%s]", DebugState::bShowHitboxes ? "ON" : "OFF");
-        text.print(textX, textY + rowHeight * 1, "Enemy Boxes (Red): [%s]", DebugState::bShowEnemyBoxes ? "ON" : "OFF");
-        text.print(textX, textY + rowHeight * 2, "Friendly (Green):  [%s]", DebugState::bShowFriendlyBoxes ? "ON" : "OFF");
-        text.print(textX, textY + rowHeight * 3, "Inner Core (Yel):  [%s]", DebugState::bShowCollisionCyls ? "ON" : "OFF");
+        text.print(textX, textY + rowHeight * 0, 255, "Master Hitboxes:   [%s]", DebugState::bShowHitboxes ? "ON" : "OFF");
+        text.print(textX, textY + rowHeight * 1, 255, "Enemy Boxes (Red): [%s]", DebugState::bShowEnemyBoxes ? "ON" : "OFF");
+        text.print(textX, textY + rowHeight * 2, 255, "Friendly (Green):  [%s]", DebugState::bShowFriendlyBoxes ? "ON" : "OFF");
+        text.print(textX, textY + rowHeight * 3, 255, "Inner Core (Yel):  [%s]", DebugState::bShowCollisionCyls ? "ON" : "OFF");
     }
     else if (DebugState::activeTab == TAB_PLAYER) {
-        text.print(textX, textY + rowHeight * 0, "God Mode (HP/MP):  [%s]", DebugState::bGodMode ? "ON" : "OFF");
-        text.print(textX, textY + rowHeight * 1, "Infinite Arrows:   [%s]", DebugState::bInfiniteArrows ? "ON" : "OFF");
-        text.print(textX, textY + rowHeight * 2, "Moon Jump (L+Z):   [%s]", DebugState::bMoonJump ? "ON" : "OFF");
-        text.print(textX, textY + rowHeight * 3, "Heart->Rupee Drop: [%s]", DebugState::bHeartToRupee ? "ON" : "OFF");
+        text.print(textX, textY + rowHeight * 0, 255, "God Mode (HP/MP):  [%s]", DebugState::bGodMode ? "ON" : "OFF");
+        text.print(textX, textY + rowHeight * 1, 255, "Infinite Arrows:   [%s]", DebugState::bInfiniteArrows ? "ON" : "OFF");
+        text.print(textX, textY + rowHeight * 2, 255, "Moon Jump (L+Z):   [%s]", DebugState::bMoonJump ? "ON" : "OFF");
+        text.print(textX, textY + rowHeight * 3, 255, "Heart->Rupee Drop: [%s]", DebugState::bHeartToRupee ? "ON" : "OFF");
     }
 
     text.setFontSize(11.5f, 11.5f);
     text.setCharColor(JUtility::TColor(150, 195, 220, 255));
-    text.print(panelX + 10.0f, panelY + panelH - 10.0f, "L+D-Pad: Move | L+A: Select | L+R: Next Tab");
+    text.print(panelX + 10.0f, panelY + panelH - 10.0f, 255, "L+D-Pad: Move | L+A: Select | L+R: Next Tab");
 }
 
 // ============================================================================
 // 6. HOOK CALLBACKS & MENU INPUT NAVIGATION
 // ============================================================================
 
-static HookAction on_end_frame_render_pre(ModContext*, void*, void*, void*) {
+static HookAction on_draw_opa_post(ModContext*, void*, void*, void*) {
     render_all_hitboxes_3d();
     render_debug_menu_2d();
     return HOOK_CONTINUE;
@@ -423,8 +429,8 @@ static void handle_menu_controls() {
 extern "C" {
 
 MOD_EXPORT ModResult mod_initialize(ModError*) {
-    if (mods::hook::add_pre<EndFrameRender>(on_end_frame_render_pre) != MOD_OK) {
-        mods::log::error("[Debugger] Failed to hook mDoGph_BlankingON");
+    if (mods::hook::add_post<DrawOpaPass>(on_draw_opa_post) != MOD_OK) {
+        mods::log::error("[Debugger] Failed to hook dComIfGd_drawOpa");
     }
     if (mods::hook::add_pre<CreateItem>(on_create_item_pre) != MOD_OK) {
         mods::log::error("[Debugger] Failed to hook fopAcM_createItem");
