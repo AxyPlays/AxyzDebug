@@ -21,10 +21,11 @@ IMPORT_SERVICE(LogService, svc_log);
 IMPORT_SERVICE(HookService, svc_hook);
 
 // ============================================================================
-// 1. HOOKS
+// 1. HOOKS (Exported, non-overloaded symbols)
 // ============================================================================
 
-DEFINE_HOOK(dComIfGd_drawOpa, DrawOpaPass);
+// J2DOrthoGraph::setPort runs every frame during the 2D HUD pass after 3D draws
+DEFINE_HOOK(J2DOrthoGraph::setPort, HudOrthoPort);
 DEFINE_HOOK(fopAcM_createItem, CreateItem);
 
 // ============================================================================
@@ -66,6 +67,7 @@ static const char* kTabNames[TAB_COUNT] = {
 
 namespace DebugState {
     bool bMenuOpen          = true;
+    bool bInOverlayRender   = false; // Re-entrancy guard for J2DOrthoGraph::setPort
     int  activeTab          = TAB_SPAWNER;
     int  cursorIndex        = 0;
 
@@ -246,10 +248,10 @@ static void* draw_actor_projected_hitbox_cb(void* actorPtr, void* ctxPtr) {
     if (isEnemy && !DebugState::bShowEnemyBoxes) return nullptr;
     if (!isEnemy && !DebugState::bShowFriendlyBoxes) return nullptr;
 
-    f32 radius = actor->cull.size.box.max.x;
-    f32 height = actor->cull.size.box.max.y - actor->cull.size.box.min.y;
-    if (radius <= 5.0f || radius > 800.0f) radius = (actor->scale.x > 0.1f) ? (actor->scale.x * 45.0f) : 45.0f;
-    if (height <= 5.0f || height > 800.0f) height = (actor->scale.y > 0.1f) ? (actor->scale.y * 120.0f) : 120.0f;
+    f32 radius = (actor->scale.x > 0.1f) ? (actor->scale.x * 48.0f) : 45.0f;
+    f32 height = (actor->scale.y > 0.1f) ? (actor->scale.y * 130.0f) : 120.0f;
+    if (radius > 600.0f) radius = 600.0f;
+    if (height > 800.0f) height = 800.0f;
 
     cXyz footPos = actor->current.pos;
     cXyz headPos(footPos.x, footPos.y + height, footPos.z);
@@ -259,9 +261,9 @@ static void* draw_actor_projected_hitbox_cb(void* actorPtr, void* ctxPtr) {
     if (!world_to_screen(ctx->view, headPos, sxHead, syHead)) return nullptr;
 
     f32 boxH = syFoot - syHead;
-    if (boxH < 6.0f) boxH = 6.0f;
-    f32 boxW = boxH * (radius / (height > 1.0f ? height : 1.0f)) * 1.6f;
-    if (boxW < 8.0f) boxW = 8.0f;
+    if (boxH < 8.0f) boxH = 8.0f;
+    f32 boxW = boxH * (radius / (height > 1.0f ? height : 1.0f)) * 1.65f;
+    if (boxW < 10.0f) boxW = 10.0f;
 
     f32 left = sxFoot - boxW * 0.5f;
     f32 top  = syHead;
@@ -360,6 +362,9 @@ static void draw_imgui_button(JUTFont* font, f32 x, f32 y, f32 w, const char* la
 }
 
 static void render_imgui_overlay() {
+    if (DebugState::bInOverlayRender) return;
+    DebugState::bInOverlayRender = true;
+
     JUTFont* font = mDoExt_getMesgFont();
     setup_2d_gx();
 
@@ -390,95 +395,97 @@ static void render_imgui_overlay() {
         title.print(winX + 21.0f, winY + 16.0f, 255, "Dusklight Debugger  [L+Start]");
     }
 
-    if (!DebugState::bMenuOpen) return;
+    if (DebugState::bMenuOpen) {
+        const f32 bodyY = winY + titleH;
+        const f32 bodyH = 168.0f;
 
-    const f32 bodyY = winY + titleH;
-    const f32 bodyH = 168.0f;
+        draw_filled_rect(winX, bodyY, winW, bodyH, GXColor{ 15, 17, 22, 232 });
+        draw_outline_rect(winX, bodyY, winW, bodyH, 1.0f, GXColor{ 65, 85, 115, 220 });
 
-    draw_filled_rect(winX, bodyY, winW, bodyH, GXColor{ 15, 17, 22, 232 });
-    draw_outline_rect(winX, bodyY, winW, bodyH, 1.0f, GXColor{ 65, 85, 115, 220 });
-
-    // TabBar
-    f32 tabY = bodyY + 4.0f;
-    f32 tabW = (winW - 16.0f) / static_cast<f32>(TAB_COUNT);
-    for (int t = 0; t < TAB_COUNT; ++t) {
-        f32 tx = winX + 8.0f + t * tabW;
-        bool active = (t == DebugState::activeTab);
-        GXColor tCol = active ? GXColor{ 52, 115, 190, 250 } : GXColor{ 28, 34, 46, 230 };
-        draw_filled_rect(tx, tabY, tabW - 2.0f, 19.0f, tCol);
-        if (active) {
-            draw_filled_rect(tx, tabY + 17.0f, tabW - 2.0f, 2.0f, GXColor{ 100, 180, 255, 255 });
+        // TabBar
+        f32 tabY = bodyY + 4.0f;
+        f32 tabW = (winW - 16.0f) / static_cast<f32>(TAB_COUNT);
+        for (int t = 0; t < TAB_COUNT; ++t) {
+            f32 tx = winX + 8.0f + t * tabW;
+            bool active = (t == DebugState::activeTab);
+            GXColor tCol = active ? GXColor{ 52, 115, 190, 250 } : GXColor{ 28, 34, 46, 230 };
+            draw_filled_rect(tx, tabY, tabW - 2.0f, 19.0f, tCol);
+            if (active) {
+                draw_filled_rect(tx, tabY + 17.0f, tabW - 2.0f, 2.0f, GXColor{ 100, 180, 255, 255 });
+            }
+            if (font) {
+                J2DPrint tp = make_printer(font);
+                tp.initiate();
+                tp.setFontSize(12.5f, 12.5f);
+                tp.setCharColor(active ? JUtility::TColor(255, 255, 255, 255) : JUtility::TColor(165, 175, 190, 255));
+                tp.print(tx + 12.0f, tabY + 14.0f, 255, "%s", kTabNames[t]);
+            }
         }
+        draw_line_2d(winX + 6.0f, tabY + 20.0f, winX + winW - 6.0f, tabY + 20.0f, 1.0f, GXColor{ 52, 115, 190, 240 });
+
+        // Content Widgets
+        f32 itemX = winX + 12.0f;
+        f32 itemW = winW - 24.0f;
+        f32 rowY  = tabY + 27.0f;
+        f32 stepY = 23.0f;
+
+        if (DebugState::activeTab == TAB_SPAWNER) {
+            if (DebugState::cursorIndex == 0) {
+                draw_filled_rect(itemX - 4.0f, rowY - 2.0f, itemW + 8.0f, 19.0f, GXColor{ 41, 74, 122, 175 });
+            }
+            draw_filled_rect(itemX, rowY, 155.0f, 15.0f, GXColor{ 28, 42, 62, 240 });
+            draw_outline_rect(itemX, rowY, 155.0f, 15.0f, 1.0f, GXColor{ 75, 130, 195, 220 });
+            if (font) {
+                J2DPrint p = make_printer(font);
+                p.initiate();
+                p.setFontSize(12.5f, 12.5f);
+                p.setCharColor(JUtility::TColor(240, 245, 255, 255));
+                p.print(itemX + 6.0f, rowY + 12.0f, 255, "< %s >", kSpawnPresets[DebugState::selectedPreset].label);
+                p.print(itemX + 163.0f, rowY + 12.0f, 255, "Entity");
+            }
+
+            draw_imgui_slider(font, itemX, rowY + stepY * 1, itemW, "Distance", DebugState::spawnDistance, 100, 800, DebugState::cursorIndex == 1);
+            draw_imgui_slider(font, itemX, rowY + stepY * 2, itemW, "Count", DebugState::spawnCount, 1, 8, DebugState::cursorIndex == 2);
+            draw_imgui_button(font, itemX, rowY + stepY * 3, itemW, "Spawn Selected Entity (L+A)", DebugState::cursorIndex == 3);
+        }
+        else if (DebugState::activeTab == TAB_HITBOXES) {
+            draw_imgui_checkbox(font, itemX, rowY + stepY * 0, itemW, "Enable Hitbox Overlay", DebugState::bShowHitboxes, DebugState::cursorIndex == 0);
+            draw_imgui_checkbox(font, itemX, rowY + stepY * 1, itemW, "Enemy Hurt/Hitboxes (Red)", DebugState::bShowEnemyBoxes, DebugState::cursorIndex == 1);
+            draw_imgui_checkbox(font, itemX, rowY + stepY * 2, itemW, "Friendly / Midna (Green)", DebugState::bShowFriendlyBoxes, DebugState::cursorIndex == 2);
+            draw_imgui_checkbox(font, itemX, rowY + stepY * 3, itemW, "Show Actor ID & HP Tags", DebugState::bShowLabelsAndHP, DebugState::cursorIndex == 3);
+        }
+        else if (DebugState::activeTab == TAB_PLAYER) {
+            draw_imgui_checkbox(font, itemX, rowY + stepY * 0, itemW, "God Mode (Full HP/Magic)", DebugState::bGodMode, DebugState::cursorIndex == 0);
+            draw_imgui_checkbox(font, itemX, rowY + stepY * 1, itemW, "Infinite Arrows", DebugState::bInfiniteAmmo, DebugState::cursorIndex == 1);
+            draw_imgui_checkbox(font, itemX, rowY + stepY * 2, itemW, "Moon Jump (Hold L+Z)", DebugState::bMoonJump, DebugState::cursorIndex == 2);
+            draw_imgui_checkbox(font, itemX, rowY + stepY * 3, itemW, "Super Movement Speed", DebugState::bSuperSpeed, DebugState::cursorIndex == 3);
+        }
+
+        // Status Footer Bar
+        f32 footY = bodyY + bodyH - 22.0f;
+        draw_filled_rect(winX + 4.0f, footY, winW - 8.0f, 18.0f, GXColor{ 22, 26, 35, 240 });
         if (font) {
-            J2DPrint tp = make_printer(font);
-            tp.initiate();
-            tp.setFontSize(12.5f, 12.5f);
-            tp.setCharColor(active ? JUtility::TColor(255, 255, 255, 255) : JUtility::TColor(165, 175, 190, 255));
-            tp.print(tx + 12.0f, tabY + 14.0f, 255, "%s", kTabNames[t]);
+            J2DPrint fp = make_printer(font);
+            fp.initiate();
+            fp.setFontSize(11.0f, 11.0f);
+            fp.setCharColor(JUtility::TColor(135, 195, 255, 255));
+            if (DebugState::toastTimer > 0) {
+                DebugState::toastTimer--;
+                fp.print(winX + 10.0f, footY + 13.0f, 255, "%s", DebugState::lastActionMsg);
+            } else {
+                fp.print(winX + 10.0f, footY + 13.0f, 255, "L+R: Tab | L+DPad: Nav | L+A: Use | L+X: Midna");
+            }
         }
     }
-    draw_line_2d(winX + 6.0f, tabY + 20.0f, winX + winW - 6.0f, tabY + 20.0f, 1.0f, GXColor{ 52, 115, 190, 240 });
 
-    // Content Widgets
-    f32 itemX = winX + 12.0f;
-    f32 itemW = winW - 24.0f;
-    f32 rowY  = tabY + 27.0f;
-    f32 stepY = 23.0f;
-
-    if (DebugState::activeTab == TAB_SPAWNER) {
-        if (DebugState::cursorIndex == 0) {
-            draw_filled_rect(itemX - 4.0f, rowY - 2.0f, itemW + 8.0f, 19.0f, GXColor{ 41, 74, 122, 175 });
-        }
-        draw_filled_rect(itemX, rowY, 155.0f, 15.0f, GXColor{ 28, 42, 62, 240 });
-        draw_outline_rect(itemX, rowY, 155.0f, 15.0f, 1.0f, GXColor{ 75, 130, 195, 220 });
-        if (font) {
-            J2DPrint p = make_printer(font);
-            p.initiate();
-            p.setFontSize(12.5f, 12.5f);
-            p.setCharColor(JUtility::TColor(240, 245, 255, 255));
-            p.print(itemX + 6.0f, rowY + 12.0f, 255, "< %s >", kSpawnPresets[DebugState::selectedPreset].label);
-            p.print(itemX + 163.0f, rowY + 12.0f, 255, "Entity");
-        }
-
-        draw_imgui_slider(font, itemX, rowY + stepY * 1, itemW, "Distance", DebugState::spawnDistance, 100, 800, DebugState::cursorIndex == 1);
-        draw_imgui_slider(font, itemX, rowY + stepY * 2, itemW, "Count", DebugState::spawnCount, 1, 8, DebugState::cursorIndex == 2);
-        draw_imgui_button(font, itemX, rowY + stepY * 3, itemW, "Spawn Selected Entity (L+A)", DebugState::cursorIndex == 3);
-    }
-    else if (DebugState::activeTab == TAB_HITBOXES) {
-        draw_imgui_checkbox(font, itemX, rowY + stepY * 0, itemW, "Enable Hitbox Overlay", DebugState::bShowHitboxes, DebugState::cursorIndex == 0);
-        draw_imgui_checkbox(font, itemX, rowY + stepY * 1, itemW, "Enemy Hurt/Hitboxes (Red)", DebugState::bShowEnemyBoxes, DebugState::cursorIndex == 1);
-        draw_imgui_checkbox(font, itemX, rowY + stepY * 2, itemW, "Friendly / Midna (Green)", DebugState::bShowFriendlyBoxes, DebugState::cursorIndex == 2);
-        draw_imgui_checkbox(font, itemX, rowY + stepY * 3, itemW, "Show Actor ID & HP Tags", DebugState::bShowLabelsAndHP, DebugState::cursorIndex == 3);
-    }
-    else if (DebugState::activeTab == TAB_PLAYER) {
-        draw_imgui_checkbox(font, itemX, rowY + stepY * 0, itemW, "God Mode (Full HP/Magic)", DebugState::bGodMode, DebugState::cursorIndex == 0);
-        draw_imgui_checkbox(font, itemX, rowY + stepY * 1, itemW, "Infinite Arrows", DebugState::bInfiniteAmmo, DebugState::cursorIndex == 1);
-        draw_imgui_checkbox(font, itemX, rowY + stepY * 2, itemW, "Moon Jump (Hold L+Z)", DebugState::bMoonJump, DebugState::cursorIndex == 2);
-        draw_imgui_checkbox(font, itemX, rowY + stepY * 3, itemW, "Super Movement Speed", DebugState::bSuperSpeed, DebugState::cursorIndex == 3);
-    }
-
-    // Status Footer Bar
-    f32 footY = bodyY + bodyH - 22.0f;
-    draw_filled_rect(winX + 4.0f, footY, winW - 8.0f, 18.0f, GXColor{ 22, 26, 35, 240 });
-    if (font) {
-        J2DPrint fp = make_printer(font);
-        fp.initiate();
-        fp.setFontSize(11.0f, 11.0f);
-        fp.setCharColor(JUtility::TColor(135, 195, 255, 255));
-        if (DebugState::toastTimer > 0) {
-            DebugState::toastTimer--;
-            fp.print(winX + 10.0f, footY + 13.0f, 255, "%s", DebugState::lastActionMsg);
-        } else {
-            fp.print(winX + 10.0f, footY + 13.0f, 255, "L+R: Tab | L+DPad: Nav | L+A: Use | L+X: Midna");
-        }
-    }
+    DebugState::bInOverlayRender = false;
 }
 
 // ============================================================================
 // 7. HOOK CALLBACKS & CONTROLS
 // ============================================================================
 
-static void on_draw_opa_post(ModContext*, void*, void*, void*) {
+static void on_hud_ortho_port_post(ModContext*, void*, void*, void*) {
     render_imgui_overlay();
 }
 
@@ -563,7 +570,7 @@ static void handle_controls() {
 extern "C" {
 
 MOD_EXPORT ModResult mod_initialize(ModError*) {
-    mods::hook::add_post<DrawOpaPass>(on_draw_opa_post);
+    mods::hook::add_post<HudOrthoPort>(on_hud_ortho_port_post);
     mods::hook::add_pre<CreateItem>(on_create_item_pre);
     mods::log::info("[Dusklight Debugger] ImGui-Style Overlay & Hitbox Visualizer Loaded!");
     return MOD_OK;
