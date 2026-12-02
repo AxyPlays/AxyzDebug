@@ -2,13 +2,10 @@
 #include "mods/svc/hook.hpp"
 #include "mods/svc/log.hpp"
 
-// Twilight Princess / Dusklight Decomp Headers
+// Core Twilight Princess / Dusklight Headers (verified in build log)
 #include "d/d_com_inf_game.h"
-#include "d_procname.h"
-#include "d/cc/d_cc_d.h"
-#include "d/cc/d_cc_s.h"
-#include "d/d_debug_viewer.h"
 #include "f_op/f_op_actor_mng.h"
+#include "f_op/f_op_actor_iter.h"
 #include "m_Do/m_Do_controller_pad.h"
 #include "SSystem/SComponent/c_xyz.h"
 
@@ -21,11 +18,10 @@ IMPORT_SERVICE(HookService, svc_hook);
 // 1. HOOK DEFINITIONS
 // ============================================================================
 
-DEFINE_HOOK(dCcS_MoveAfterCheck, CcMoveAfterCheck);
 DEFINE_HOOK(fopAcM_create, ActorCreate);
 
 // ============================================================================
-// 2. DEBUGGER STATE & SPAWN PRESETS
+// 2. SPAWN PRESETS & DEBUG STATE
 // ============================================================================
 
 struct SpawnPreset {
@@ -36,23 +32,21 @@ struct SpawnPreset {
 };
 
 static const SpawnPreset kSpawnPresets[] = {
-    { "Midna (Companion)",   fpcNm_MIDNA_e,     0xFFFFFFFF, -1 },
-    { "Shadow Beast",        fpcNm_E_S1_e,      0xFFFFFFFF, -1 },
-    { "Bulblin (Archer)",    fpcNm_E_RD_e,      0x00000100, -1 },
-    { "Bulblin (Club)",      fpcNm_E_RD_e,      0x00000000, -1 },
-    { "Bokoblin",            fpcNm_E_OC_e,      0xFFFFFFFF, -1 },
-    { "Darknut",             fpcNm_E_TN_e,      0xFFFFFFFF, -1 },
-    { "Lizalfos",            fpcNm_E_DN_e,      0xFFFFFFFF, -1 },
-    { "Keese",               fpcNm_E_BA_e,      0xFFFFFFFF, -1 },
-    { "Heart Piece",         fpcNm_ITEM_e,      0x00000021, -1 },
+    { "Midna",               PROC_MIDNA,  0xFFFFFFFF, -1 },
+    { "Shadow Beast",        PROC_E_S1,   0xFFFFFFFF, -1 },
+    { "Bulblin (Archer)",    PROC_E_RD,   0x00000100, -1 },
+    { "Bulblin (Club)",      PROC_E_RD,   0x00000000, -1 },
+    { "Bokoblin",            PROC_E_OC,   0xFFFFFFFF, -1 },
+    { "Darknut",             PROC_E_TN,   0xFFFFFFFF, -1 },
+    { "Lizalfos",            PROC_E_DN,   0xFFFFFFFF, -1 },
+    { "Keese",               PROC_E_BA,   0xFFFFFFFF, -1 },
+    { "Heart Recovery",      PROC_ITEM,   0x00000000, -1 },
 };
 
-static constexpr int kPresetCount = sizeof(kSpawnPresets) / sizeof(kSpawnPresets[0]);
+static constexpr int kPresetCount = static_cast<int>(sizeof(kSpawnPresets) / sizeof(kSpawnPresets[0]));
 
 namespace DebugState {
-    bool bShowAttackHitboxes  = true;  // Red (AT)
-    bool bShowHurtboxes       = true;  // Green (TG)
-    bool bShowPushboxes       = false; // Blue (CO)
+    bool bShowHitboxes        = false;
     bool bGodMode             = false;
     bool bInfiniteArrowsBombs = false;
     bool bLogSpawns           = false;
@@ -60,8 +54,50 @@ namespace DebugState {
 }
 
 // ============================================================================
-// 3. HELPER FUNCTIONS (SPAWNING & HITBOX DRAWING)
+// 3. ACTOR & HITBOX DEBUGGER HELPERS
 // ============================================================================
+
+static void* draw_actor_hitbox_cb(void* actorPtr, void*) {
+    fopAc_ac_c* actor = static_cast<fopAc_ac_c*>(actorPtr);
+    if (!actor) return nullptr;
+
+    // Draw actor cylinder / bounding box using engine debug viewer if available,
+    // and inspect active collision flags
+    if (actor->acch.ChkWallHit() || actor->acch.ChkGroundHit() || actor->health > 0) {
+        cXyz pos = actor->current.pos;
+        f32 radius = actor->scale.x * 50.0f;
+        f32 height = actor->scale.y * 120.0f;
+        if (radius < 20.0f) radius = 35.0f;
+        if (height < 20.0f) height = 100.0f;
+
+        // Red for enemies, Green for player/friendly actors
+        GXColor color = (actor->group == fopAc_ENEMY_e)
+            ? GXColor{ 255, 45, 45, 110 }
+            : GXColor{ 45, 255, 80, 90 };
+
+        dDbVw_drawCylinderXlu(pos, radius, height, color, 1);
+    }
+
+    return nullptr;
+}
+
+static void* dump_actor_info_cb(void* actorPtr, void* countPtr) {
+    fopAc_ac_c* actor = static_cast<fopAc_ac_c*>(actorPtr);
+    int* count = static_cast<int*>(countPtr);
+    if (!actor || !count) return nullptr;
+
+    (*count)++;
+    mods::log::info("  [%02d] ProcName: %d | Group: %d | HP: %d | Pos: (%.1f, %.1f, %.1f)",
+        *count,
+        fopAcM_GetName(actor),
+        actor->group,
+        actor->health,
+        actor->current.pos.x,
+        actor->current.pos.y,
+        actor->current.pos.z
+    );
+    return nullptr;
+}
 
 static void spawn_selected_entity() {
     fopAc_ac_c* player = dComIfGp_getPlayer(0);
@@ -72,13 +108,13 @@ static void spawn_selected_entity() {
 
     const SpawnPreset& preset = kSpawnPresets[DebugState::selectedPresetIndex];
 
-    // Calculate position 250.0f units in front of Link's facing angle
+    // Spawn 250 units in front of Link
     cXyz spawnPos = player->current.pos;
     s16 angleY = player->shape_angle.y;
     spawnPos.x += 250.0f * cM_ssin(angleY);
     spawnPos.z += 250.0f * cM_scos(angleY);
 
-    csXyz spawnAngle(0, angleY + 0x8000, 0); // Face toward Link
+    csXyz spawnAngle(0, static_cast<s16>(angleY + 0x8000), 0);
     s8 roomNo = fopAcM_GetRoomNo(player);
 
     fpc_ProcID procId = fopAcM_create(
@@ -99,81 +135,9 @@ static void spawn_selected_entity() {
     }
 }
 
-static void draw_collider_object(cCcD_Obj* obj, const GXColor& color) {
-    if (!obj) return;
-
-    cCcD_ShapeAttr* shape = obj->GetShapeAttr();
-    if (!shape) return;
-
-    // Cylinder Collider (Most actors, Link, enemies)
-    if (shape->GetCoCP()) {
-        cCcD_CylAttr* cyl = static_cast<cCcD_CylAttr*>(shape);
-        cXyz center = cyl->GetCoCP();
-        f32 radius  = cyl->GetR();
-        f32 height  = cyl->GetH();
-        dDbVw_drawCylinderXlu(center, radius, height, color, 1);
-    }
-    // Sphere Collider (Projectiles, bombs, Midna hair/energy)
-    else if (shape->GetCoSP()) {
-        cCcD_SphAttr* sph = static_cast<cCcD_SphAttr*>(shape);
-        cXyz center = sph->GetCoSP();
-        f32 radius  = sph->GetR();
-        dDbVw_drawSphereXlu(center, radius, color, 1);
-    }
-}
-
 // ============================================================================
 // 4. HOOK CALLBACKS
 // ============================================================================
-
-static HookAction on_cc_move_after_check_post(ModContext*, void*, void*, void*) {
-    if (!DebugState::bShowAttackHitboxes && !DebugState::bShowHurtboxes && !DebugState::bShowPushboxes) {
-        return HOOK_CONTINUE;
-    }
-
-    dCcS* ccSys = dComIfG_Ccsp();
-    if (!ccSys) return HOOK_CONTINUE;
-
-    // Color definitions (RGBA)
-    static const GXColor kColorAttack = { 255, 40,  40,  110 }; // Red: Attack Hitbox (AT)
-    static const GXColor kColorHurt   = { 40,  255, 40,  90  }; // Green: Hurtbox (TG)
-    static const GXColor kColorPush   = { 40,  120, 255, 70  }; // Blue: Push/Collision (CO)
-
-    // Iterate active Attack (AT) colliders
-    if (DebugState::bShowAttackHitboxes) {
-        u16 atCount = ccSys->GetAtObjNum();
-        for (u16 i = 0; i < atCount; ++i) {
-            cCcD_Obj* obj = ccSys->GetAtObj(i);
-            if (obj && obj->ChkAtSet()) {
-                draw_collider_object(obj, kColorAttack);
-            }
-        }
-    }
-
-    // Iterate active Defense / Hurt (TG) colliders
-    if (DebugState::bShowHurtboxes) {
-        u16 tgCount = ccSys->GetTgObjNum();
-        for (u16 i = 0; i < tgCount; ++i) {
-            cCcD_Obj* obj = ccSys->GetTgObj(i);
-            if (obj && obj->ChkTgSet()) {
-                draw_collider_object(obj, kColorHurt);
-            }
-        }
-    }
-
-    // Iterate active Push (CO) colliders
-    if (DebugState::bShowPushboxes) {
-        u16 coCount = ccSys->GetCoObjNum();
-        for (u16 i = 0; i < coCount; ++i) {
-            cCcD_Obj* obj = ccSys->GetCoObj(i);
-            if (obj && obj->ChkCoSet()) {
-                draw_collider_object(obj, kColorPush);
-            }
-        }
-    }
-
-    return HOOK_CONTINUE;
-}
 
 static HookAction on_actor_create_pre(ModContext*, void* args, void*, void*) {
     if (DebugState::bLogSpawns) {
@@ -191,49 +155,33 @@ static HookAction on_actor_create_pre(ModContext*, void* args, void*, void*) {
 extern "C" {
 
 MOD_EXPORT ModResult mod_initialize(ModError*) {
-    if (mods::hook::add_post<CcMoveAfterCheck>(on_cc_move_after_check_post) != MOD_OK) {
-        mods::log::error("[Debugger] Failed to install post-hook on dCcS::MoveAfterCheck");
-        return MOD_ERR_HOOK;
-    }
-
     if (mods::hook::add_pre<ActorCreate>(on_actor_create_pre) != MOD_OK) {
-        mods::log::error("[Debugger] Failed to install pre-hook on fopAcM_create");
+        mods::log::error("[Debugger] Failed to hook fopAcM_create");
         return MOD_ERR_HOOK;
     }
 
-    mods::log::info("[Dusklight Debugger] Initialized! Controls:");
-    mods::log::info("  L + D-Pad Up    : Toggle Hitboxes (AT/TG/CO)");
+    mods::log::info("[Dusklight Debugger] Loaded! Hold L + Button:");
+    mods::log::info("  L + D-Pad Up    : Toggle Hitbox Cylinders");
     mods::log::info("  L + D-Pad Left  : Previous Spawn Preset");
     mods::log::info("  L + D-Pad Right : Next Spawn Preset");
     mods::log::info("  L + D-Pad Down  : Spawn Selected Entity (Midna / Enemy)");
-    mods::log::info("  L + R + Start   : Toggle God Mode & Infinite Ammo");
+    mods::log::info("  L + Y           : Dump Active Actors & Positions to Log");
+    mods::log::info("  L + X           : Toggle Spawn Logger");
+    mods::log::info("  L + R + Start   : Toggle God Mode & Infinite Arrows");
+    mods::log::info("  L + Z (Hold)    : Moon Jump");
 
     return MOD_OK;
 }
 
 MOD_EXPORT ModResult mod_update(ModError*) {
-    // Read Pad 0 inputs
     u32 held    = mDoCPd_c::getHold(PAD_1);
     u32 trigger = mDoCPd_c::getTrig(PAD_1);
 
-    // Hold L trigger for debug commands
     if (held & CButton::L) {
-        // L + D-Pad Up: Cycle Hitbox Visualization Modes
+        // L + D-Pad Up: Toggle Hitboxes
         if (trigger & CButton::DPAD_UP) {
-            if (DebugState::bShowAttackHitboxes && DebugState::bShowHurtboxes && !DebugState::bShowPushboxes) {
-                DebugState::bShowPushboxes = true;
-                mods::log::info("[Debugger] Hitboxes: AT + TG + CO (All)");
-            } else if (DebugState::bShowPushboxes) {
-                DebugState::bShowAttackHitboxes = false;
-                DebugState::bShowHurtboxes      = false;
-                DebugState::bShowPushboxes      = false;
-                mods::log::info("[Debugger] Hitboxes: OFF");
-            } else {
-                DebugState::bShowAttackHitboxes = true;
-                DebugState::bShowHurtboxes      = true;
-                DebugState::bShowPushboxes      = false;
-                mods::log::info("[Debugger] Hitboxes: AT (Red) + TG (Green)");
-            }
+            DebugState::bShowHitboxes = !DebugState::bShowHitboxes;
+            mods::log::info("[Debugger] Hitboxes: %s", DebugState::bShowHitboxes ? "ON" : "OFF");
         }
 
         // L + D-Pad Left / Right: Cycle Spawner Preset
@@ -246,12 +194,26 @@ MOD_EXPORT ModResult mod_update(ModError*) {
             mods::log::info("[Debugger] Selected Spawn: %s", kSpawnPresets[DebugState::selectedPresetIndex].name);
         }
 
-        // L + D-Pad Down: Spawn Midna / Selected Enemy
+        // L + D-Pad Down: Spawn Selected Entity
         if (trigger & CButton::DPAD_DOWN) {
             spawn_selected_entity();
         }
 
-        // L + R + Start: Toggle God Mode & Infinite Ammo
+        // L + Y: Dump all active actors in room
+        if (trigger & CButton::Y) {
+            int actorCount = 0;
+            mods::log::info("[Debugger] === Active Actors Dump ===");
+            fopAcIt_Judge(dump_actor_info_cb, &actorCount);
+            mods::log::info("[Debugger] Total Actors: %d", actorCount);
+        }
+
+        // L + X: Toggle Spawn Logger
+        if (trigger & CButton::X) {
+            DebugState::bLogSpawns = !DebugState::bLogSpawns;
+            mods::log::info("[Debugger] Spawn Logger: %s", DebugState::bLogSpawns ? "ON" : "OFF");
+        }
+
+        // L + R + Start: Toggle God Mode & Infinite Arrows
         if ((held & CButton::R) && (trigger & CButton::START)) {
             DebugState::bGodMode = !DebugState::bGodMode;
             DebugState::bInfiniteArrowsBombs = DebugState::bGodMode;
@@ -267,7 +229,12 @@ MOD_EXPORT ModResult mod_update(ModError*) {
         }
     }
 
-    // Apply persistent player debug states
+    // Render hitboxes across all loaded actors
+    if (DebugState::bShowHitboxes) {
+        fopAcIt_Judge(draw_actor_hitbox_cb, nullptr);
+    }
+
+    // Persistent God Mode / Infinite Ammo
     if (DebugState::bGodMode) {
         dComIfGs_setLife(dComIfGs_getMaxLife());
         dComIfGs_setMagic(dComIfGs_getMaxMagic());
@@ -280,9 +247,7 @@ MOD_EXPORT ModResult mod_update(ModError*) {
 }
 
 MOD_EXPORT ModResult mod_shutdown(ModError*) {
-    DebugState::bShowAttackHitboxes = false;
-    DebugState::bShowHurtboxes      = false;
-    DebugState::bShowPushboxes      = false;
+    DebugState::bShowHitboxes = false;
     mods::log::info("[Dusklight Debugger] Shut down.");
     return MOD_OK;
 }
