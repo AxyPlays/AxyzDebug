@@ -5,12 +5,14 @@
 // Twilight Princess / Dusklight Headers
 #include "d/d_com_inf_game.h"
 #include "d/d_item_data.h"
+#include "d/d_drawlist.h"
 #include "f_op/f_op_actor_mng.h"
 #include "f_op/f_op_actor_iter.h"
 #include "m_Do/m_Do_controller_pad.h"
 #include "m_Do/m_Do_graphic.h"
 #include "JSystem/J2DGraph/J2DOrthoGraph.h"
 #include "JSystem/J2DGraph/J2DPrint.h"
+
 #include <cstdio>
 #include <cstdarg>
 #include <cmath>
@@ -21,15 +23,13 @@ IMPORT_SERVICE(LogService, svc_log);
 IMPORT_SERVICE(HookService, svc_hook);
 
 // ============================================================================
-// 1. HOOKS (Exported, non-overloaded symbols)
+// 1. VERIFIED FUNCTION HOOKS
 // ============================================================================
 
-// J2DOrthoGraph::setPort runs every frame during the 2D HUD pass after 3D draws
-DEFINE_HOOK(J2DOrthoGraph::setPort, HudOrthoPort);
 DEFINE_HOOK(fopAcM_createItem, CreateItem);
 
 // ============================================================================
-// 2. SPAWNER PRESETS & STATE
+// 2. SPAWNER PRESETS & DEBUGGER STATE
 // ============================================================================
 
 struct SpawnPreset {
@@ -66,8 +66,8 @@ static const char* kTabNames[TAB_COUNT] = {
 };
 
 namespace DebugState {
+    bool bInitialized       = false;
     bool bMenuOpen          = true;
-    bool bInOverlayRender   = false; // Re-entrancy guard for J2DOrthoGraph::setPort
     int  activeTab          = TAB_SPAWNER;
     int  cursorIndex        = 0;
 
@@ -91,7 +91,7 @@ namespace DebugState {
 
     // Status Toast
     char lastActionMsg[96]  = "Ready - Press L+START to toggle UI";
-    int  toastTimer         = 180;
+    int  toastTimer         = 240;
 }
 
 static void set_status(const char* fmt, ...) {
@@ -99,36 +99,43 @@ static void set_status(const char* fmt, ...) {
     va_start(args, fmt);
     vsnprintf(DebugState::lastActionMsg, sizeof(DebugState::lastActionMsg), fmt, args);
     va_end(args);
-    DebugState::toastTimer = 180;
+    DebugState::toastTimer = 240;
 }
 
 // ============================================================================
-// 3. ENTITY SPAWNER
+// 3. SAFE ENTITY SPAWNER
 // ============================================================================
 
 static void spawn_preset(int presetIdx, int count) {
+    if (presetIdx < 0 || presetIdx >= kPresetCount) presetIdx = 0;
+    if (count < 1) count = 1;
+    if (count > 8) count = 8;
+
     fopAc_ac_c* player = dComIfGp_getPlayer(0);
     if (!player) {
-        set_status("Load a save file first!");
+        set_status("Load a save file before spawning!");
         return;
     }
 
     const SpawnPreset& preset = kSpawnPresets[presetIdx];
     dStage_objectNameInf* objInfo = dStage_searchName(preset.stageObjName);
     if (!objInfo) {
-        set_status("Actor not found: %s", preset.stageObjName);
+        set_status("Actor not in stage table: %s", preset.stageObjName);
         return;
     }
 
     s8 roomNo = dComIfGp_roomControl_getStayNo();
-    if (roomNo < 0) roomNo = fopAcM_GetRoomNo(player);
+    if (roomNo < 0) {
+        roomNo = fopAcM_GetRoomNo(player);
+    }
 
     int spawned = 0;
     for (int i = 0; i < count; ++i) {
         cXyz spawnPos = player->current.pos;
-        s16 angleY = player->shape_angle.y + static_cast<s16>((i - count / 2) * 0x1200);
+        s16 angleY = static_cast<s16>(player->shape_angle.y + (i - count / 2) * 0x1200);
         spawnPos.x += static_cast<f32>(DebugState::spawnDistance) * cM_ssin(angleY);
         spawnPos.z += static_cast<f32>(DebugState::spawnDistance) * cM_scos(angleY);
+        spawnPos.y += 10.0f; // Slight elevation prevents floor clipping on spawn
 
         csXyz spawnAngle(0, static_cast<s16>(angleY + 0x8000), 0);
         fpc_ProcID procId = fopAcM_create(
@@ -140,21 +147,22 @@ static void spawn_preset(int presetIdx, int count) {
             nullptr,
             objInfo->argument
         );
+
         if (procId != fpcM_ERROR_PROCESS_ID_e) {
             spawned++;
         }
     }
 
     if (spawned > 0) {
-        set_status("Spawned %dx %s (Room %d)", spawned, preset.label, roomNo);
-        mods::log::info("[Debugger] Spawned %dx %s", spawned, preset.label);
+        set_status("Spawned %dx %s (Room %d)", spawned, preset.label, static_cast<int>(roomNo));
+        mods::log::info("[Dusklight Debugger] Spawned %dx %s", spawned, preset.label);
     } else {
-        set_status("Failed to spawn %s", preset.label);
+        set_status("Spawn failed for %s", preset.label);
     }
 }
 
 // ============================================================================
-// 4. 2D PRIMITIVE & IMGUI-STYLE WIDGET HELPERS
+// 4. GX / J2D RENDERING PRIMITIVES (State-Safe)
 // ============================================================================
 
 static void setup_2d_gx() {
@@ -171,10 +179,18 @@ static void setup_2d_gx() {
     GXSetTevOrder(GX_TEVSTAGE0, GX_TEXCOORD_NULL, GX_TEXMAP_NULL, GX_COLOR0A0);
     GXSetTevOp(GX_TEVSTAGE0, GX_PASSCLR);
     GXSetZMode(GX_FALSE, GX_ALWAYS, GX_FALSE);
+    GXSetCullMode(GX_CULL_NONE);
     GXSetBlendMode(GX_BM_BLEND, GX_BL_SRCALPHA, GX_BL_INVSRCALPHA, GX_LO_CLEAR);
 }
 
+static void restore_gx_defaults() {
+    GXSetZMode(GX_TRUE, GX_LEQUAL, GX_TRUE);
+    GXSetLineWidth(6, GX_TO_ZERO);
+    GXSetCullMode(GX_CULL_BACK);
+}
+
 static void draw_filled_rect(f32 x, f32 y, f32 w, f32 h, const GXColor& col) {
+    if (w <= 0.0f || h <= 0.0f) return;
     GXSetChanMatColor(GX_COLOR0A0, col);
     GXBegin(GX_QUADS, GX_VTXFMT0, 4);
     GXPosition3f32(x,     y,     0.0f);
@@ -185,6 +201,7 @@ static void draw_filled_rect(f32 x, f32 y, f32 w, f32 h, const GXColor& col) {
 }
 
 static void draw_outline_rect(f32 x, f32 y, f32 w, f32 h, f32 lineWidth, const GXColor& col) {
+    if (w <= 0.0f || h <= 0.0f) return;
     GXSetLineWidth(static_cast<u8>(lineWidth * 6.0f), GX_TO_ZERO);
     GXSetChanMatColor(GX_COLOR0A0, col);
     GXBegin(GX_LINESTRIP, GX_VTXFMT0, 5);
@@ -214,20 +231,25 @@ static J2DPrint make_printer(JUTFont* font) {
 // ============================================================================
 
 static bool world_to_screen(const view_class* view, const cXyz& worldPos, f32& outX, f32& outY) {
+    if (!view) return false;
+    if (!std::isfinite(worldPos.x) || !std::isfinite(worldPos.y) || !std::isfinite(worldPos.z)) return false;
+
     Vec camSpace;
     MTXMultVec(const_cast<MtxP>(view->viewMtx), reinterpret_cast<const Vec*>(&worldPos), &camSpace);
 
-    // In GameCube/GX camera space, forward is -Z
-    if (camSpace.z >= -10.0f) return false;
+    // Camera looks down -Z in GX
+    if (camSpace.z >= -12.0f || !std::isfinite(camSpace.z)) return false;
 
     f32 fovyRad = (view->fovy * 3.14159265f) / 180.0f;
     f32 tanHalfFov = std::tan(fovyRad * 0.5f);
-    if (tanHalfFov <= 0.001f) return false;
+    if (tanHalfFov <= 0.001f || view->aspect <= 0.01f) return false;
 
-    f32 ndcX = camSpace.x / (-camSpace.z * tanHalfFov * view->aspect);
-    f32 ndcY = camSpace.y / (-camSpace.z * tanHalfFov);
+    f32 invDepth = 1.0f / (-camSpace.z * tanHalfFov);
+    f32 ndcX = (camSpace.x * invDepth) / view->aspect;
+    f32 ndcY = camSpace.y * invDepth;
 
-    if (ndcX < -1.3f || ndcX > 1.3f || ndcY < -1.3f || ndcY > 1.3f) return false;
+    if (!std::isfinite(ndcX) || !std::isfinite(ndcY)) return false;
+    if (ndcX < -1.25f || ndcX > 1.25f || ndcY < -1.25f || ndcY > 1.25f) return false;
 
     outX = (ndcX + 1.0f) * 320.0f;
     outY = (1.0f - ndcY) * 240.0f;
@@ -248,10 +270,13 @@ static void* draw_actor_projected_hitbox_cb(void* actorPtr, void* ctxPtr) {
     if (isEnemy && !DebugState::bShowEnemyBoxes) return nullptr;
     if (!isEnemy && !DebugState::bShowFriendlyBoxes) return nullptr;
 
-    f32 radius = (actor->scale.x > 0.1f) ? (actor->scale.x * 48.0f) : 45.0f;
-    f32 height = (actor->scale.y > 0.1f) ? (actor->scale.y * 130.0f) : 120.0f;
-    if (radius > 600.0f) radius = 600.0f;
-    if (height > 800.0f) height = 800.0f;
+    f32 scaleX = (std::isfinite(actor->scale.x) && actor->scale.x > 0.1f) ? actor->scale.x : 1.0f;
+    f32 scaleY = (std::isfinite(actor->scale.y) && actor->scale.y > 0.1f) ? actor->scale.y : 1.0f;
+
+    f32 radius = scaleX * 48.0f;
+    f32 height = scaleY * 130.0f;
+    if (radius > 500.0f) radius = 500.0f;
+    if (height > 700.0f) height = 700.0f;
 
     cXyz footPos = actor->current.pos;
     cXyz headPos(footPos.x, footPos.y + height, footPos.z);
@@ -262,15 +287,18 @@ static void* draw_actor_projected_hitbox_cb(void* actorPtr, void* ctxPtr) {
 
     f32 boxH = syFoot - syHead;
     if (boxH < 8.0f) boxH = 8.0f;
+    if (boxH > 460.0f) boxH = 460.0f;
+
     f32 boxW = boxH * (radius / (height > 1.0f ? height : 1.0f)) * 1.65f;
     if (boxW < 10.0f) boxW = 10.0f;
+    if (boxW > 600.0f) boxW = 600.0f;
 
     f32 left = sxFoot - boxW * 0.5f;
     f32 top  = syHead;
 
     GXColor borderCol = isEnemy
         ? GXColor{ 255, 55, 55, 245 }     // Red: Enemy Hurt/Hitbox
-        : GXColor{ 50, 235, 115, 235 };   // Green: Player / Midna / NPC
+        : GXColor{ 50, 235, 115, 235 };   // Green: Link / Midna / NPC
     GXColor fillCol = isEnemy
         ? GXColor{ 255, 40, 40, 35 }
         : GXColor{ 40, 235, 110, 28 };
@@ -286,7 +314,7 @@ static void* draw_actor_projected_hitbox_cb(void* actorPtr, void* ctxPtr) {
             GXColor{ 255, 210, 45, 235 });
     }
 
-    if (DebugState::bShowLabelsAndHP && ctx->font) {
+    if (DebugState::bShowLabelsAndHP && ctx->font && top > 14.0f && top < 470.0f) {
         J2DPrint label = make_printer(ctx->font);
         label.initiate();
         label.setFontSize(10.5f, 10.5f);
@@ -300,12 +328,12 @@ static void* draw_actor_projected_hitbox_cb(void* actorPtr, void* ctxPtr) {
 }
 
 // ============================================================================
-// 6. PREMIUM IMGUI-STYLE DARK OVERLAY UI
+// 6. IMGUI-STYLE WIDGETS & OVERLAY WINDOW
 // ============================================================================
 
 static void draw_imgui_checkbox(JUTFont* font, f32 x, f32 y, f32 w, const char* label, bool checked, bool hovered) {
     if (hovered) {
-        draw_filled_rect(x - 4.0f, y - 2.0f, w + 8.0f, 19.0f, GXColor{ 41, 74, 122, 175 });
+        draw_filled_rect(x - 4.0f, y - 2.0f, w + 8.0f, 19.0f, GXColor{ 41, 74, 122, 180 });
     }
     draw_filled_rect(x, y, 14.0f, 14.0f, GXColor{ 28, 42, 62, 240 });
     draw_outline_rect(x, y, 14.0f, 14.0f, 1.0f, GXColor{ 75, 130, 195, 220 });
@@ -323,13 +351,14 @@ static void draw_imgui_checkbox(JUTFont* font, f32 x, f32 y, f32 w, const char* 
 
 static void draw_imgui_slider(JUTFont* font, f32 x, f32 y, f32 w, const char* label, int val, int minVal, int maxVal, bool hovered) {
     if (hovered) {
-        draw_filled_rect(x - 4.0f, y - 2.0f, w + 8.0f, 19.0f, GXColor{ 41, 74, 122, 175 });
+        draw_filled_rect(x - 4.0f, y - 2.0f, w + 8.0f, 19.0f, GXColor{ 41, 74, 122, 180 });
     }
     f32 barW = 125.0f;
     draw_filled_rect(x, y, barW, 14.0f, GXColor{ 28, 42, 62, 240 });
     draw_outline_rect(x, y, barW, 14.0f, 1.0f, GXColor{ 75, 130, 195, 220 });
 
-    f32 t = static_cast<f32>(val - minVal) / static_cast<f32>(maxVal - minVal);
+    f32 denom = static_cast<f32>(maxVal - minVal);
+    f32 t = (denom > 0.0f) ? (static_cast<f32>(val - minVal) / denom) : 0.0f;
     if (t < 0.0f) t = 0.0f;
     if (t > 1.0f) t = 1.0f;
     f32 grabX = x + 2.0f + t * (barW - 12.0f);
@@ -362,13 +391,10 @@ static void draw_imgui_button(JUTFont* font, f32 x, f32 y, f32 w, const char* la
 }
 
 static void render_imgui_overlay() {
-    if (DebugState::bInOverlayRender) return;
-    DebugState::bInOverlayRender = true;
-
     JUTFont* font = mDoExt_getMesgFont();
     setup_2d_gx();
 
-    // 1. Render Projected Hitboxes First
+    // 1. Projected Hitbox Visualizer
     if (DebugState::bShowHitboxes && dComIfGp_getPlayer(0)) {
         view_class* view = dComIfGd_getView();
         if (view) {
@@ -377,7 +403,7 @@ static void render_imgui_overlay() {
         }
     }
 
-    // 2. Render ImGui Window
+    // 2. Floating ImGui-Style Window
     const f32 winX = 16.0f;
     const f32 winY = 16.0f;
     const f32 winW = 285.0f;
@@ -423,7 +449,7 @@ static void render_imgui_overlay() {
         }
         draw_line_2d(winX + 6.0f, tabY + 20.0f, winX + winW - 6.0f, tabY + 20.0f, 1.0f, GXColor{ 52, 115, 190, 240 });
 
-        // Content Widgets
+        // Tab Contents
         f32 itemX = winX + 12.0f;
         f32 itemW = winW - 24.0f;
         f32 rowY  = tabY + 27.0f;
@@ -431,7 +457,7 @@ static void render_imgui_overlay() {
 
         if (DebugState::activeTab == TAB_SPAWNER) {
             if (DebugState::cursorIndex == 0) {
-                draw_filled_rect(itemX - 4.0f, rowY - 2.0f, itemW + 8.0f, 19.0f, GXColor{ 41, 74, 122, 175 });
+                draw_filled_rect(itemX - 4.0f, rowY - 2.0f, itemW + 8.0f, 19.0f, GXColor{ 41, 74, 122, 180 });
             }
             draw_filled_rect(itemX, rowY, 155.0f, 15.0f, GXColor{ 28, 42, 62, 240 });
             draw_outline_rect(itemX, rowY, 155.0f, 15.0f, 1.0f, GXColor{ 75, 130, 195, 220 });
@@ -478,16 +504,26 @@ static void render_imgui_overlay() {
         }
     }
 
-    DebugState::bInOverlayRender = false;
+    restore_gx_defaults();
 }
 
 // ============================================================================
-// 7. HOOK CALLBACKS & CONTROLS
+// 7. NATIVE 2D DRAWLIST ENTRY (Zero Extra Hooks Required!)
 // ============================================================================
 
-static void on_hud_ortho_port_post(ModContext*, void*, void*, void*) {
-    render_imgui_overlay();
-}
+class DebugOverlayDrawList final : public dDlst_base_c {
+public:
+    void draw() override {
+        if (!DebugState::bInitialized) return;
+        render_imgui_overlay();
+    }
+};
+
+static DebugOverlayDrawList g_overlayDrawList;
+
+// ============================================================================
+// 8. HOOK CALLBACKS & INPUT CONTROLS
+// ============================================================================
 
 static HookAction on_create_item_pre(ModContext*, void* args, void*, void*) {
     if (DebugState::bHeartToRupee) {
@@ -564,19 +600,21 @@ static void handle_controls() {
 }
 
 // ============================================================================
-// 8. MOD LIFECYCLE EXPORTS
+// 9. MOD LIFECYCLE EXPORTS
 // ============================================================================
 
 extern "C" {
 
 MOD_EXPORT ModResult mod_initialize(ModError*) {
-    mods::hook::add_post<HudOrthoPort>(on_hud_ortho_port_post);
     mods::hook::add_pre<CreateItem>(on_create_item_pre);
-    mods::log::info("[Dusklight Debugger] ImGui-Style Overlay & Hitbox Visualizer Loaded!");
+    DebugState::bInitialized = true;
+    mods::log::info("[Dusklight Debugger] Initialized cleanly via dComIfGd_set2DOpa!");
     return MOD_OK;
 }
 
 MOD_EXPORT ModResult mod_update(ModError*) {
+    if (!DebugState::bInitialized) return MOD_OK;
+
     handle_controls();
 
     if (DebugState::bGodMode) {
@@ -593,10 +631,14 @@ MOD_EXPORT ModResult mod_update(ModError*) {
         }
     }
 
+    // Queue our 2D overlay & hitboxes into Twilight Princess's official 2D draw list
+    dComIfGd_set2DOpa(&g_overlayDrawList);
+
     return MOD_OK;
 }
 
 MOD_EXPORT ModResult mod_shutdown(ModError*) {
+    DebugState::bInitialized  = false;
     DebugState::bShowHitboxes = false;
     DebugState::bMenuOpen     = false;
     return MOD_OK;
