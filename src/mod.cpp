@@ -2,7 +2,7 @@
 #include "mods/svc/hook.hpp"
 #include "mods/svc/log.hpp"
 
-// Twilight Princess / Dusklight Headers (All verified in your build include paths)
+// Twilight Princess / Dusklight Headers
 #include "d/d_com_inf_game.h"
 #include "d/d_item_data.h"
 #include "f_op/f_op_actor_mng.h"
@@ -12,6 +12,7 @@
 #include "JSystem/J2DGraph/J2DOrthoGraph.h"
 #include "JSystem/J2DGraph/J2DPrint.h"
 #include <cstdio>
+#include <cstdarg>
 #include <cmath>
 
 DEFINE_MOD();
@@ -202,8 +203,12 @@ static void draw_line_2d(f32 x0, f32 y0, f32 x1, f32 y1, f32 lineWidth, const GX
     GXEnd();
 }
 
+static J2DPrint make_printer(JUTFont* font) {
+    return J2DPrint(font, JUtility::TColor(255, 255, 255, 255), JUtility::TColor(0, 0, 0, 255));
+}
+
 // ============================================================================
-// 5. 3D-TO-2D PROJECTED HITBOX VISUALIZER (Guaranteed visible over any scene)
+// 5. 3D-TO-2D PROJECTED HITBOX VISUALIZER
 // ============================================================================
 
 static bool world_to_screen(const view_class* view, const cXyz& worldPos, f32& outX, f32& outY) {
@@ -268,12 +273,10 @@ static void* draw_actor_projected_hitbox_cb(void* actorPtr, void* ctxPtr) {
         ? GXColor{ 255, 40, 40, 35 }
         : GXColor{ 40, 235, 110, 28 };
 
-    // Translucent fill + crisp 2D bounding hitbox + center crosshair
     draw_filled_rect(left, top, boxW, boxH, fillCol);
     draw_outline_rect(left, top, boxW, boxH, 2.0f, borderCol);
     draw_line_2d(sxFoot - 4.0f, syFoot, sxFoot + 4.0f, syFoot, 1.5f, borderCol);
 
-    // Draw inner core attack box for enemies
     if (isEnemy) {
         f32 coreW = boxW * 0.55f;
         f32 coreH = boxH * 0.55f;
@@ -281,9 +284,8 @@ static void* draw_actor_projected_hitbox_cb(void* actorPtr, void* ctxPtr) {
             GXColor{ 255, 210, 45, 235 });
     }
 
-    // Draw Actor NameID & HP tag above box
     if (DebugState::bShowLabelsAndHP && ctx->font) {
-        J2DPrint label(ctx->font, 0.0f);
+        J2DPrint label = make_printer(ctx->font);
         label.initiate();
         label.setFontSize(10.5f, 10.5f);
         label.setCharColor(isEnemy
@@ -303,15 +305,13 @@ static void draw_imgui_checkbox(JUTFont* font, f32 x, f32 y, f32 w, const char* 
     if (hovered) {
         draw_filled_rect(x - 4.0f, y - 2.0f, w + 8.0f, 19.0f, GXColor{ 41, 74, 122, 175 });
     }
-    // ImGui FrameBg box
     draw_filled_rect(x, y, 14.0f, 14.0f, GXColor{ 28, 42, 62, 240 });
     draw_outline_rect(x, y, 14.0f, 14.0f, 1.0f, GXColor{ 75, 130, 195, 220 });
     if (checked) {
-        // ImGui CheckMark accent fill
         draw_filled_rect(x + 3.0f, y + 3.0f, 8.0f, 8.0f, GXColor{ 66, 150, 250, 255 });
     }
     if (font) {
-        J2DPrint p(font, 0.0f);
+        J2DPrint p = make_printer(font);
         p.initiate();
         p.setFontSize(13.0f, 13.0f);
         p.setCharColor(JUtility::TColor(235, 240, 248, 255));
@@ -334,7 +334,7 @@ static void draw_imgui_slider(JUTFont* font, f32 x, f32 y, f32 w, const char* la
     draw_filled_rect(grabX, y + 2.0f, 8.0f, 10.0f, GXColor{ 66, 150, 250, 255 });
 
     if (font) {
-        J2DPrint p(font, 0.0f);
+        J2DPrint p = make_printer(font);
         p.initiate();
         p.setFontSize(12.5f, 12.5f);
         p.setCharColor(JUtility::TColor(235, 240, 248, 255));
@@ -351,7 +351,7 @@ static void draw_imgui_button(JUTFont* font, f32 x, f32 y, f32 w, const char* la
     draw_outline_rect(x, y, w, 18.0f, 1.0f, GXColor{ 95, 165, 245, 240 });
 
     if (font) {
-        J2DPrint p(font, 0.0f);
+        J2DPrint p = make_printer(font);
         p.initiate();
         p.setFontSize(13.0f, 13.0f);
         p.setCharColor(JUtility::TColor(255, 255, 255, 255));
@@ -363,7 +363,7 @@ static void render_imgui_overlay() {
     JUTFont* font = mDoExt_getMesgFont();
     setup_2d_gx();
 
-    // 1. Render Projected Hitboxes First (behind UI window)
+    // 1. Render Projected Hitboxes First
     if (DebugState::bShowHitboxes && dComIfGp_getPlayer(0)) {
         view_class* view = dComIfGd_getView();
         if (view) {
@@ -378,14 +378,12 @@ static void render_imgui_overlay() {
     const f32 winW = 285.0f;
     const f32 titleH = 22.0f;
 
-    // ImGui TitleBarActive
     draw_filled_rect(winX, winY, winW, titleH, GXColor{ 26, 56, 96, 245 });
     draw_outline_rect(winX, winY, winW, titleH, 1.0f, GXColor{ 70, 120, 180, 230 });
-    // Collapse triangle indicator
     draw_filled_rect(winX + 7.0f, winY + 7.0f, 8.0f, 8.0f, GXColor{ 130, 195, 255, 255 });
 
     if (font) {
-        J2DPrint title(font, 0.0f);
+        J2DPrint title = make_printer(font);
         title.initiate();
         title.setFontSize(13.0f, 13.0f);
         title.setCharColor(JUtility::TColor(245, 248, 255, 255));
@@ -397,11 +395,10 @@ static void render_imgui_overlay() {
     const f32 bodyY = winY + titleH;
     const f32 bodyH = 168.0f;
 
-    // ImGui WindowBg + Border
     draw_filled_rect(winX, bodyY, winW, bodyH, GXColor{ 15, 17, 22, 232 });
     draw_outline_rect(winX, bodyY, winW, bodyH, 1.0f, GXColor{ 65, 85, 115, 220 });
 
-    // ImGui TabBar
+    // TabBar
     f32 tabY = bodyY + 4.0f;
     f32 tabW = (winW - 16.0f) / static_cast<f32>(TAB_COUNT);
     for (int t = 0; t < TAB_COUNT; ++t) {
@@ -413,14 +410,13 @@ static void render_imgui_overlay() {
             draw_filled_rect(tx, tabY + 17.0f, tabW - 2.0f, 2.0f, GXColor{ 100, 180, 255, 255 });
         }
         if (font) {
-            J2DPrint tp(font, 0.0f);
+            J2DPrint tp = make_printer(font);
             tp.initiate();
             tp.setFontSize(12.5f, 12.5f);
             tp.setCharColor(active ? JUtility::TColor(255, 255, 255, 255) : JUtility::TColor(165, 175, 190, 255));
             tp.print(tx + 12.0f, tabY + 14.0f, 255, "%s", kTabNames[t]);
         }
     }
-    // Tab bar separator line
     draw_line_2d(winX + 6.0f, tabY + 20.0f, winX + winW - 6.0f, tabY + 20.0f, 1.0f, GXColor{ 52, 115, 190, 240 });
 
     // Content Widgets
@@ -430,14 +426,13 @@ static void render_imgui_overlay() {
     f32 stepY = 23.0f;
 
     if (DebugState::activeTab == TAB_SPAWNER) {
-        // Combo selector row
         if (DebugState::cursorIndex == 0) {
             draw_filled_rect(itemX - 4.0f, rowY - 2.0f, itemW + 8.0f, 19.0f, GXColor{ 41, 74, 122, 175 });
         }
         draw_filled_rect(itemX, rowY, 155.0f, 15.0f, GXColor{ 28, 42, 62, 240 });
         draw_outline_rect(itemX, rowY, 155.0f, 15.0f, 1.0f, GXColor{ 75, 130, 195, 220 });
         if (font) {
-            J2DPrint p(font, 0.0f);
+            J2DPrint p = make_printer(font);
             p.initiate();
             p.setFontSize(12.5f, 12.5f);
             p.setCharColor(JUtility::TColor(240, 245, 255, 255));
@@ -466,7 +461,7 @@ static void render_imgui_overlay() {
     f32 footY = bodyY + bodyH - 22.0f;
     draw_filled_rect(winX + 4.0f, footY, winW - 8.0f, 18.0f, GXColor{ 22, 26, 35, 240 });
     if (font) {
-        J2DPrint fp(font, 0.0f);
+        J2DPrint fp = make_printer(font);
         fp.initiate();
         fp.setFontSize(11.0f, 11.0f);
         fp.setCharColor(JUtility::TColor(135, 195, 255, 255));
@@ -483,9 +478,8 @@ static void render_imgui_overlay() {
 // 7. HOOK CALLBACKS & CONTROLS
 // ============================================================================
 
-static HookAction on_draw_opa_post(ModContext*, void*, void*, void*) {
+static void on_draw_opa_post(ModContext*, void*, void*, void*) {
     render_imgui_overlay();
-    return HOOK_CONTINUE;
 }
 
 static HookAction on_create_item_pre(ModContext*, void* args, void*, void*) {
