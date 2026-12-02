@@ -1,6 +1,6 @@
 {
-  "id": "com.example.AXYZ",
-  "name": "Axys Debut Menu",
+  "id": "dev.axy.debug",
+  "name": "Axys Debug Menu",
   "version": "@Alpha_1@",
   "author": "Axy",
   "description": "A Dusklight Debugger, tank u fimmel for da help"
