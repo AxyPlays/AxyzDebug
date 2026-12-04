@@ -1,0 +1,17 @@
+window[mod-id="dev.axy.debug"] .axyz-menu-banner {
+    padding: 10dp;
+    margin-bottom: 10dp;
+    background-color: #006614;
+    border-radius: 6dp;
+}
+
+window[mod-id="dev.axy.debug"] .axyz-menu-title {
+    font-size: 18dp;
+    font-weight: bold;
+    color: #eaf2ff;
+}
+
+window[mod-id="dev.axy.debug"] .axyz-menu-subtitle {
+    font-size: 12dp;
+    color: #9fb3d1;
+}
