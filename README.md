@@ -5,6 +5,12 @@ A standalone Debug Mod for [Dusklight](https://github.com/TwilitRealm/dusklight)
 See the [Dusklight modding documentation](https://github.com/TwilitRealm/dusklight/blob/main/docs/modding.md)
 for the full mod API: services, hooking game functions, asset overlays, and more.
 
+## Debug menu
+
+Open the in-game menu with **L3 + R3** or **L + Start**, or select **Axyz Debug** from the menu bar.
+The RML-based menu has tabs for spawning the original actor presets, configuring hitbox visualization,
+and enabling the original player options (god mode, infinite arrows, moon jump, and heart-to-rupee drops).
+The gamepad shortcut for moon jump is **hold L + Z**.
 
 > [!IMPORTANT]
 > This mods updates will take a 1-4 days 
